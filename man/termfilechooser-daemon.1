@@ -1,0 +1,69 @@
+.TH TERMFILECHOOSER-DAEMON 1 "December 2026" "termfilechooser-rs" "User Commands"
+.SH NAME
+termfilechooser-daemon \- XDG Desktop Portal FileChooser backend
+.SH SYNOPSIS
+.B termfilechooser-daemon
+.RI [ options ]
+.SH DESCRIPTION
+.B termfilechooser-daemon
+registers the termfilechooser-rs FileChooser backend on the user's session
+bus. Applications reach it through
+.BR xdg-desktop-portal (1)
+after the backend is selected in portals.conf.
+.PP
+The daemon starts a configured terminal and the termfilechooser UI helper for
+each request. It does not open or create the selected file. Applications
+receive local file URIs through the standard portal response.
+.SH OPTIONS
+.TP
+.B --help, -h
+Print command usage and exit.
+.TP
+.B --version
+Print the daemon version and exit.
+.TP
+.BI --check-config " PATH"
+Parse and validate the specified TOML configuration file, print its schema
+version, and exit.
+.SH CONFIGURATION
+The daemon reads
+.I $XDG_CONFIG_HOME/termfilechooser-rs/config.toml
+or, when XDG_CONFIG_HOME is unset,
+.IR ~/.config/termfilechooser-rs/config.toml .
+The example configuration is installed under
+.IR share/termfilechooser-rs/config.toml.example .
+.PP
+Terminal launch commands are argv arrays. No shell is used to interpret
+configured arguments.
+.PP
+Before selecting this backend, create a configuration file with at least one
+.B [[managers]]
+entry. Each entry has a unique ID, display name, sort order, argv command, and
+capabilities. There is no default manager. The helper filters managers by
+request capabilities, runs a sole match directly, and shows a numbered menu
+when multiple entries match. Old
+.B chooser.command
+and
+.B chooser.capabilities
+fields are rejected and must be rewritten by hand. A command that does not
+implement the configured contract stops the request with a diagnostic. See
+.BR termfilechooser-rs (7)
+for the command protocol.
+.SH FILES
+.TP
+.I share/xdg-desktop-portal/portals/termfilechooser-rs.portal
+Portal backend descriptor.
+.TP
+.I share/dbus-1/services/org.freedesktop.impl.portal.desktop.termfilechooser_rs.service
+Session bus activation service.
+.TP
+.I share/termfilechooser-rs/portals.conf.example
+Example backend selection entry.
+.SH EXIT STATUS
+The daemon exits with status 0 after a successful informational or config
+check command. Startup and validation errors are printed to standard error and
+return a non-zero status.
+.SH SEE ALSO
+.BR termfilechooser-rs (7),
+.BR portals.conf (5),
+.BR xdg-desktop-portal (1)

@@ -1,0 +1,102 @@
+.TH TERMFILECHOOSER-RS 7 "December 2026" "termfilechooser-rs" "Miscellaneous Information Manual"
+.SH NAME
+termfilechooser-rs \- terminal-driven XDG Desktop Portal FileChooser backend
+.SH DESCRIPTION
+termfilechooser-rs implements the backend FileChooser interface used by
+.BR xdg-desktop-portal (1).
+Applications continue to call
+.BR org.freedesktop.portal.FileChooser ;
+the portal daemon selects this implementation for OpenFile and SaveFile.
+.PP
+The backend descriptor ID is
+.BR termfilechooser-rs .
+Its private session bus name is
+.BR org.freedesktop.impl.portal.desktop.termfilechooser_rs .
+These names allow it to coexist with a separately installed chooser backend.
+.SH INSTALLATION
+Install the daemon, UI helper, portal descriptor, and D-Bus activation service
+under the same prefix. The service file contains the install prefix's absolute
+daemon path. Nix packages install both executables and their portal metadata
+in the package output.
+.SH PORTAL SELECTION
+Add the following entry to the existing
+.BR portals.conf (5)
+file; preserve its other interface preferences:
+.PP
+.nf
+[preferred]
+org.freedesktop.impl.portal.FileChooser=termfilechooser-rs;gtk
+.fi
+.PP
+The names are tried from left to right. A desktop-specific
+.I <desktop>-portals.conf
+can override the generic
+.I portals.conf
+file. Restart the user's xdg-desktop-portal process after changing this
+selection.
+.SH CONFIGURATION
+The user configuration file is
+.I $XDG_CONFIG_HOME/termfilechooser-rs/config.toml
+or
+.IR ~/.config/termfilechooser-rs/config.toml .
+See the installed
+.I config.toml.example
+for the schema. Configure the terminal and each manager command as argv
+arrays. Before selecting this backend, add at least one
+.B [[managers]]
+entry with a unique ID, display name, sort order, command, and capability
+list. There is no default manager. The configuration keeps
+.B schema_version = 1
+but replaces the earlier single-manager
+.B chooser.command
+and
+.B chooser.capabilities
+fields; old configurations are rejected and are not migrated automatically.
+.PP
+Managers with no capability for the request are skipped. A sole compatible
+manager runs directly; multiple compatible managers are shown as
+.IR display_name\ (id)
+in ascending sort order and require a numbered choice. Invalid choices are
+reprompted. Entering q or closing standard input cancels the portal request.
+The choice applies only to the current request.
+.PP
+OpenFile requests map to one of four operations: open-file,
+open-multiple-files, open-directory, and open-multiple-directories. The
+multiple-file operation requires both open-file and open-multiple-files; the
+multiple-directory operation requires both open-directory and
+open-multiple-directories. A single-directory manager is not selected as a
+fallback for a multiple-directory request. SaveFile maps to save-directory.
+The writable option on OpenFile does not add a manager capability or change
+the selected operation. The backend success response reports the requested
+writable boolean; the option does not change filesystem permissions or the
+NUL-delimited manager result format.
+.PP
+Each manager command receives one argv element per configured template entry.
+The placeholders are
+.BR {operation} ,
+.BR {start_directory} ,
+and
+.BR {result_file} .
+The wrapper receives OPERATION, START_DIRECTORY, and RESULT_FILE as its
+three positional arguments. The configuration schema remains version 1, but
+the old open-multiple capability, {intent}/{multiple} placeholders, and
+four-argument wrappers are not supported.
+The command runs in the start directory with stdin, stdout, and stderr
+inherited. It must write absolute Unix path bytes separated by NUL and ending
+in NUL to the private result file, then exit 0. Exit 1 means cancellation and
+requires an absent or empty result file. Other exit statuses fail the request.
+The result file is limited to 16 MiB; path length and path count are limited
+by the configured values.
+.PP
+No shell parsing, quoting, variable expansion, or glob expansion is applied.
+The project validates results and supports this generic command protocol; it
+does not provide or certify manager-specific wrappers. The installed
+file-manager support guide, support.md, gives a wrapper contract example.
+.SH LIMITATIONS
+Only local file URIs are returned. The backend does not promise to attach the
+external terminal window to the calling application's window. Users maintain
+and validate their configured command and terminal emulator combination.
+.SH SEE ALSO
+.BR termfilechooser-daemon (1),
+.BR portals.conf (5),
+.BR xdg-desktop-portal (1)

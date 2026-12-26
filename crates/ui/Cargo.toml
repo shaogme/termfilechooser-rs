@@ -1,0 +1,9 @@
+[package]
+name = "termfilechooser-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+termfilechooser-terminal-ui.workspace = true
+

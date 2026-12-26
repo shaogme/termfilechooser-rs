@@ -1,0 +1,13 @@
+[package]
+name = "termfilechooser-backend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+libc.workspace = true
+termfilechooser-domain.workspace = true
+termfilechooser-ui-protocol.workspace = true
+tokio.workspace = true
+zbus.workspace = true
+

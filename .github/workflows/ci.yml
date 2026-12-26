@@ -1,0 +1,46 @@
+name: Rust and release package
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: ${{ matrix.arch }} checks
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Install cargo-cop
+        run: cargo install cargo-cop --locked
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --all-targets --all-features --workspace -- -D warnings
+      - name: Tests
+        run: cargo test --workspace --all-targets --all-features
+      - name: Rust standards
+        run: cargo cop --all-targets --all-features --workspace
+      - name: Build release package
+        run: make release-package
+      - uses: actions/upload-artifact@v7
+        with:
+          name: termfilechooser-rs-${{ matrix.arch }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error

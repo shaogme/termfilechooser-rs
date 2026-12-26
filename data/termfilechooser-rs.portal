@@ -1,0 +1,4 @@
+[portal]
+DBusName=org.freedesktop.impl.portal.desktop.termfilechooser_rs
+Interfaces=org.freedesktop.impl.portal.FileChooser
+

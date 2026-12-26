@@ -1,0 +1,12 @@
+[package]
+name = "termfilechooser-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+termfilechooser-backend.workspace = true
+termfilechooser-config.workspace = true
+tokio.workspace = true
+zbus.workspace = true
+

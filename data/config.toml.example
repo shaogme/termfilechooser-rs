@@ -1,0 +1,49 @@
+schema_version = 1
+
+[general]
+log_level = "info"
+max_parallel_requests = 4
+request_start_timeout_ms = 10000
+interaction_timeout_ms = 0
+ipc_timeout_ms = 5000
+runtime_subdir = "termfilechooser-rs"
+
+[terminal]
+launcher = ["xterm", "-e", "{ui}", "--session", "{session}", "--title", "{title}"]
+title_format = "Select a file"
+
+[chooser]
+initial_directory = "home"
+empty_selection = "cancel"
+
+[[managers]]
+id = "primary"
+display_name = "Primary files"
+sort_order = 10
+# Replace this path with a command or script you maintain. The project does
+# not install this command or provide manager-specific CLI support.
+command = [
+  "/home/alice/.local/bin/primary-portal-wrapper",
+  "{operation}",
+  "{start_directory}",
+  "{result_file}",
+]
+capabilities = ["open-file", "open-multiple-files", "open-directory", "save-directory"]
+
+[[managers]]
+id = "secondary"
+display_name = "Secondary files"
+sort_order = 20
+command = [
+  "/home/alice/.local/bin/secondary-portal-wrapper",
+  "{operation}",
+  "{start_directory}",
+  "{result_file}",
+]
+capabilities = ["open-file", "open-directory"]
+
+[limits]
+max_uri_count = 256
+max_ipc_frame_bytes = 1048576
+max_path_bytes = 4096
+

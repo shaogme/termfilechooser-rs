@@ -1,0 +1,136 @@
+set timeout 30
+log_user 1
+
+set scenario_file $env(TFC_VM_SCENARIO_FILE)
+set transcript_directory $env(TFC_VM_TRANSCRIPT_DIR)
+set scenario_handle [open $scenario_file r]
+set scenario [string trim [read $scenario_handle]]
+close $scenario_handle
+log_file -noappend [file join $transcript_directory "$scenario.expect.log"]
+set env(TERM) xterm-256color
+set env(LINES) 30
+set env(COLUMNS) 100
+
+proc finish {exit_code} {
+    global scenario transcript_directory
+    set status_handle [open [file join $transcript_directory "$scenario.exit"] w]
+    puts $status_handle "scenario=$scenario exit=$exit_code"
+    close $status_handle
+    log_file
+    exit $exit_code
+}
+
+proc expect_prompt {pattern label} {
+    global scenario
+    expect {
+        -re $pattern { return }
+        timeout {
+            send_error "expect timeout scenario=$scenario waiting=$label\n"
+            finish 124
+        }
+        eof {
+            send_error "expect EOF scenario=$scenario waiting=$label\n"
+            finish 125
+        }
+    }
+}
+
+proc choose_manager {number} {
+    expect_prompt {Manager \[1-[0-9]+, q cancels\]: ?} "manager menu"
+    send -- "$number\r"
+    after 150
+}
+
+proc send_key {value} {
+    send -- $value
+    after 150
+}
+
+proc wait_for_entry {name} {
+    expect_prompt $name "manager entry $name"
+    after 250
+}
+
+if {[llength $argv] < 1} {
+    send_error "terminal PTY launcher did not receive the helper argv\n"
+    finish 2
+}
+spawn -noecho {*}$argv
+stty rows 30 columns 100 < $spawn_out(slave,name)
+
+switch -- $scenario {
+    yazi-single {
+        choose_manager 1
+        wait_for_entry {chosen file}
+        send_key j
+        send_key "\r"
+    }
+    writable-open {
+        choose_manager 1
+        wait_for_entry {chosen file}
+        send_key j
+        send_key "\r"
+    }
+    yazi-multiple {
+        choose_manager 1
+        wait_for_entry {first file}
+        send_key j
+        send_key " "
+        send_key j
+        send_key " "
+        send_key "\r"
+    }
+    ranger-single {
+        choose_manager 2
+        wait_for_entry {chosen file}
+        send_key "\r"
+    }
+    open-multiple-files {
+        choose_manager 2
+        wait_for_entry {first file}
+        send_key v
+        send_key "\r"
+    }
+    open-directory {
+        choose_manager 1
+        wait_for_entry {selected directory}
+        send_key l
+        send_key q
+    }
+    open-multiple-directories {
+    }
+    save-file {
+        wait_for_entry {save directory}
+        send_key l
+        send_key q
+        expect_prompt {Save as} "SaveFile name prompt"
+        send_key "\r"
+    }
+    cancel-menu {
+        choose_manager q
+    }
+    cancel-manager {
+        choose_manager 2
+        wait_for_entry {chosen file}
+        send_key q
+    }
+    default {
+        send_error "unknown manager VM scenario=$scenario\n"
+        finish 2
+    }
+}
+
+expect {
+    eof { }
+    timeout {
+        send_error "expect timeout scenario=$scenario waiting=helper exit\n"
+        finish 124
+    }
+}
+set child_status [wait]
+set exit_code [lindex $child_status 3]
+if {$exit_code != 0} {
+    send_error "helper exit scenario=$scenario status=$exit_code\n"
+    finish 1
+}
+finish 0
