@@ -42,19 +42,44 @@ described below.
 
 Downstream applications can use the public APIs in the existing workspace
 crates to run a chooser in the application sandbox, verify file grants, and
-return application-visible paths through the portal backend. The host daemon
-accepts a managed provider registry through `Daemon::run_with_options`; each
-managed app ID is sent only to its registered provider. An offline provider or
-grant failure returns a portal error and never starts the host chooser.
+return application-visible paths through the portal backend. The daemon's
+`Daemon::run_with_pipeline_factory` method receives the fully initialized host
+pipeline and returns the pipeline used by `BackendService`. The normal CLI
+serve path uses the host pipeline unchanged.
+
+Downstream code can compose managed providers at this seam:
+
+```rust,ignore
+let channel: Arc<dyn AppInstanceChannel> =
+    Arc::new(UnixAppInstanceChannel::new(endpoint));
+let provider = Arc::new(ManagedAppProvider::new(
+    identity.clone(),
+    channel,
+    request_timeout,
+));
+let mut registry = ManagedProviderRegistry::default();
+registry.register_provider(identity.app_id(), provider)?;
+
+Daemon::run_with_pipeline_factory(&logger, move |host| {
+    Arc::new(registry.compose(host))
+})
+.await?;
+```
+
+Managed app IDs are explicit: a missing or offline provider returns a portal
+error and never starts the host chooser. The provider uses the existing
+`AppInstanceChannel` boundary; `UnixAppInstanceChannel` is available, and a
+downstream transport can implement the trait for an inherited socket or a
+connection broker.
 
 The app-side `ChooserApi` accepts a chooser driver and interaction provider.
-`ManagedAppSession` runs the configured `GrantVerifier` before it creates a
-request-bound selection. Unix sockets use a private endpoint, peer credentials,
-an instance credential, a fresh per-request credential, bounded CBOR frames,
-and request/instance ID checks. A downstream transport can implement
-`AppInstanceChannel` when the sandbox needs an inherited socket or connection
-broker. See [App-sandbox integration](docs/support.md#app-sandbox-integration)
-for the API flow and trust boundary.
+`ManagedAppSession` runs the app-side `GrantVerifier` before it creates a
+request-bound selection. `BackendService` applies shared request and result
+validation to both host and granted outcomes. Unix sockets use a private
+endpoint, peer credentials, an instance credential, a fresh per-request
+credential, bounded CBOR frames, and request/instance ID checks. See
+[App-sandbox integration](docs/support.md#app-sandbox-integration) for the API
+flow and trust boundary.
 
 ## Requirements
 

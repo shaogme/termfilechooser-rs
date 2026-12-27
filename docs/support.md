@@ -46,6 +46,54 @@ current folder when it exists as a directory. Otherwise it uses the startup
 snapshot of `$HOME` when `chooser.initial_directory = "home"`, then the
 daemon's working directory.
 
+## App-sandbox integration
+
+An application that needs paths from its own sandbox can run the chooser and
+grant verifier in its app process, then return a grant-bound result through a
+managed provider. This uses a separate startup seam from the configured host
+manager routes; it does not add daemon configuration.
+
+In the daemon process, build the app-instance channel and provider before
+starting the service. Pass a factory to `Daemon::run_with_pipeline_factory`
+that composes the managed registry with the initialized host pipeline:
+
+```rust,ignore
+let channel: Arc<dyn AppInstanceChannel> =
+    Arc::new(UnixAppInstanceChannel::new(endpoint));
+let provider = Arc::new(ManagedAppProvider::new(
+    identity.clone(),
+    channel,
+    request_timeout,
+));
+let mut registry = ManagedProviderRegistry::default();
+registry.register_provider(identity.app_id(), provider)?;
+
+Daemon::run_with_pipeline_factory(&logger, move |host| {
+    Arc::new(registry.compose(host))
+})
+.await?;
+```
+
+`UnixAppInstanceChannel` is the built-in adapter. A downstream can implement
+`AppInstanceChannel` when it uses an inherited socket or a connection broker;
+the provider registry and factory do not depend on the concrete transport.
+Keep managed IDs explicit. If an ID is marked managed but has no online
+provider, the request fails and does not fall back to the host chooser.
+
+In the app process, construct `ChooserApi` with the app's chooser driver and
+interaction implementation, then give it to `ManagedAppSession` with an
+`Arc<dyn GrantVerifier>` and the selection limits. Serve that session through
+`AppInstanceServer`. The grant verifier checks and maps selected paths before
+the session creates a request-bound granted selection. Keep that verifier on
+the app side, where it can check the app's grants and map sandbox-visible
+paths. The backend still validates the request ID and common result shape
+before encoding the response, but it does not require granted paths to exist
+in the host filesystem.
+
+The normal daemon CLI startup uses the initialized host runtime unchanged.
+The downstream factory is called once per service startup, after the host
+runtime is ready and before the portal interface is registered.
+
 ## Requests and routes
 
 Add an explicit `[[routes]]` entry for each operation an executor can handle.

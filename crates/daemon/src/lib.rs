@@ -2,4 +2,4 @@
 
 mod runtime;
 
-pub use runtime::{Daemon, DaemonOptions};
+pub use runtime::Daemon;

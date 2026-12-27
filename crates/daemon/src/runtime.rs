@@ -2,7 +2,7 @@ use std::{env, error::Error, ffi::OsString, path::PathBuf, sync::Arc, time::Dura
 
 use termfilechooser_backend::{
     BACKEND_BUS_NAME, BackendInterface, BackendRuntime, BackendRuntimeOptions, BackendService,
-    ManagedProviderRegistry,
+    RequestPipeline,
 };
 use termfilechooser_config::{Config, InitialDirectory};
 use termfilechooser_domain::{LocalPath, SelectionLimits};
@@ -19,6 +19,16 @@ use tokio::signal::ctrl_c;
 use tracing::{debug, error, info};
 use zbus::Connection;
 
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(test)]
+use termfilechooser_backend::{PipelineOutcome, RequestExecutionError, RequestFuture};
+#[cfg(test)]
+use termfilechooser_domain::{
+    GrantValidatedSelection, GrantVerificationError, GrantVerifier, PortalRequest, RequestId,
+    RequestMode, RequestOptions, SelectedFiles,
+};
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const USAGE: &str = "Usage: termfilechooser-daemon [--help | --version | --check-config PATH]";
 
@@ -30,17 +40,6 @@ enum DaemonCommand {
 }
 
 pub struct Daemon;
-
-#[derive(Default)]
-pub struct DaemonOptions {
-    managed_providers: ManagedProviderRegistry,
-}
-
-impl DaemonOptions {
-    pub fn new(managed_providers: ManagedProviderRegistry) -> Self {
-        Self { managed_providers }
-    }
-}
 
 impl DaemonCommand {
     fn parse(mut arguments: impl Iterator<Item = OsString>) -> Result<Self, Box<dyn Error>> {
@@ -89,15 +88,19 @@ impl Daemon {
                 Ok(())
             }
             DaemonCommand::CheckConfig(path) => Self::check_config(path),
-            DaemonCommand::Serve => Self::run_session(logger, DaemonOptions::default()).await,
+            DaemonCommand::Serve => Self::run_session(logger, |host| host).await,
         }
     }
 
-    pub async fn run_with_options(
+    /// Starts the daemon service with a downstream pipeline around the host runtime.
+    pub async fn run_with_pipeline_factory<F>(
         logger: &LoggingHandle,
-        options: DaemonOptions,
-    ) -> Result<(), Box<dyn Error>> {
-        Self::run_session(logger, options).await
+        factory: F,
+    ) -> Result<(), Box<dyn Error>>
+    where
+        F: FnOnce(Arc<dyn RequestPipeline>) -> Arc<dyn RequestPipeline>,
+    {
+        Self::run_session(logger, factory).await
     }
 
     fn check_config(path: PathBuf) -> Result<(), Box<dyn Error>> {
@@ -106,10 +109,10 @@ impl Daemon {
         Ok(())
     }
 
-    async fn run_session(
-        logger: &LoggingHandle,
-        options: DaemonOptions,
-    ) -> Result<(), Box<dyn Error>> {
+    async fn run_session<F>(logger: &LoggingHandle, factory: F) -> Result<(), Box<dyn Error>>
+    where
+        F: FnOnce(Arc<dyn RequestPipeline>) -> Arc<dyn RequestPipeline>,
+    {
         let config = Config::load()?;
         logger.set_level(config.log_level())?;
         info!(
@@ -189,10 +192,10 @@ impl Daemon {
             limits: TaskLimits::new(config.max_uri_count(), config.max_path_bytes()),
             interaction_timeout,
         });
-        let pipeline = options.managed_providers.compose(Arc::new(runtime));
+        let pipeline = create_pipeline(Arc::new(runtime), factory);
         let backend = BackendInterface::new(BackendService::with_limits(
             config.max_parallel_requests(),
-            Arc::new(pipeline),
+            pipeline,
             SelectionLimits::new(config.max_uri_count(), config.max_path_bytes()),
         ));
         backend.register(&connection).await.inspect_err(|_| {
@@ -222,4 +225,151 @@ impl Daemon {
         ctrl_c().await?;
         Ok(())
     }
+}
+
+fn create_pipeline<F>(host: Arc<dyn RequestPipeline>, factory: F) -> Arc<dyn RequestPipeline>
+where
+    F: FnOnce(Arc<dyn RequestPipeline>) -> Arc<dyn RequestPipeline>,
+{
+    factory(host)
+}
+
+#[cfg(test)]
+struct HostPipeline {
+    calls: Arc<AtomicUsize>,
+}
+
+#[cfg(test)]
+struct GrantIdentityVerifier;
+
+#[cfg(test)]
+struct ManagedWrapper {
+    host: Arc<dyn RequestPipeline>,
+    managed_app_id: String,
+    managed_calls: Arc<AtomicUsize>,
+}
+
+#[cfg(test)]
+impl RequestPipeline for HostPipeline {
+    fn execute(&self, _request: PortalRequest) -> RequestFuture<'_> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(PipelineOutcome::Cancelled) })
+    }
+}
+
+#[cfg(test)]
+impl GrantVerifier for GrantIdentityVerifier {
+    fn verify_and_map(
+        &self,
+        _request: &PortalRequest,
+        candidates: &[LocalPath],
+    ) -> Result<Vec<LocalPath>, GrantVerificationError> {
+        Ok(candidates.to_vec())
+    }
+}
+
+#[cfg(test)]
+impl RequestPipeline for ManagedWrapper {
+    fn execute(&self, request: PortalRequest) -> RequestFuture<'_> {
+        if request.app_id != self.managed_app_id {
+            return self.host.execute(request);
+        }
+        self.managed_calls.fetch_add(1, Ordering::SeqCst);
+        let selection = SelectedFiles {
+            paths: vec![LocalPath::new("/sandbox/selection.txt")],
+            selected_filter: None,
+            choices: Vec::new(),
+            writable: None,
+        };
+        let outcome = GrantValidatedSelection::verify(
+            &request,
+            selection,
+            &GrantIdentityVerifier,
+            SelectionLimits::default(),
+        )
+        .map(PipelineOutcome::SelectedGranted)
+        .map_err(|_| RequestExecutionError::GrantDenied);
+        Box::pin(async move { outcome })
+    }
+}
+
+#[cfg(test)]
+fn request(app_id: &str, mode: RequestMode) -> PortalRequest {
+    PortalRequest {
+        request_id: RequestId::from_bytes([1; 16]),
+        app_id: app_id.to_owned(),
+        parent_window: String::new(),
+        title: "Choose a file".to_owned(),
+        mode,
+        options: RequestOptions {
+            accept_label: None,
+            modal: false,
+            multiple: false,
+            directory: false,
+            writable: false,
+            filters: Vec::new(),
+            current_filter: None,
+            choices: Vec::new(),
+            current_folder: None,
+            current_name: None,
+            current_file: None,
+        },
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn factory_runs_once_and_can_route_managed_requests_while_delegating_to_host() {
+    let host_calls = Arc::new(AtomicUsize::new(0));
+    let managed_calls = Arc::new(AtomicUsize::new(0));
+    let factory_calls = Arc::new(AtomicUsize::new(0));
+    let host: Arc<dyn RequestPipeline> = Arc::new(HostPipeline {
+        calls: Arc::clone(&host_calls),
+    });
+    let pipeline = create_pipeline(host, {
+        let factory_calls = Arc::clone(&factory_calls);
+        let managed_calls = Arc::clone(&managed_calls);
+        move |host| {
+            factory_calls.fetch_add(1, Ordering::SeqCst);
+            Arc::new(ManagedWrapper {
+                host,
+                managed_app_id: "sandbox.app".to_owned(),
+                managed_calls,
+            }) as Arc<dyn RequestPipeline>
+        }
+    });
+
+    assert_eq!(factory_calls.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        pipeline
+            .execute(request("desktop.app", RequestMode::OpenFile))
+            .await,
+        Ok(PipelineOutcome::Cancelled)
+    ));
+    assert!(matches!(
+        pipeline
+            .execute(request("sandbox.app", RequestMode::SaveFile))
+            .await,
+        Ok(PipelineOutcome::SelectedGranted(_))
+    ));
+    assert_eq!(host_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(managed_calls.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn identity_factory_preserves_the_host_pipeline_for_default_serve() {
+    let host_calls = Arc::new(AtomicUsize::new(0));
+    let host: Arc<dyn RequestPipeline> = Arc::new(HostPipeline {
+        calls: Arc::clone(&host_calls),
+    });
+    let pipeline = create_pipeline(host, |host| host);
+
+    assert!(matches!(
+        pipeline
+            .execute(request("desktop.app", RequestMode::OpenFile))
+            .await,
+        Ok(PipelineOutcome::Cancelled)
+    ));
+    assert_eq!(host_calls.load(Ordering::SeqCst), 1);
 }

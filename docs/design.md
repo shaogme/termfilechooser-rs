@@ -235,7 +235,38 @@ The code exposes interfaces for the main replaceable boundaries:
   validates only the `host` location.
 - `RequestPipeline` lets the D-Bus-facing service delegate request execution;
   `BackendRuntime` implements the host pipeline and `CompositePipeline`
-  dispatches configured managed app IDs.
+  dispatches configured managed app IDs. `Daemon::run_with_pipeline_factory`
+  gives downstream code the initialized host pipeline and installs the
+  returned pipeline in `BackendService`; the regular CLI path uses the host
+  pipeline directly.
+
+A downstream can build its provider registry before startup, then compose it
+with the host pipeline in the factory:
+
+```rust,ignore
+let mut registry = ManagedProviderRegistry::default();
+registry.register_provider(app_id, Arc::new(provider))?;
+
+Daemon::run_with_pipeline_factory(&logger, move |host| {
+    Arc::new(registry.compose(host))
+})
+.await?;
+```
+
+The provider receives an `Arc<dyn AppInstanceChannel>`. The built-in
+`UnixAppInstanceChannel` implements that boundary; downstream code can
+implement the same trait for another app-instance transport. A wrapper should
+delegate non-managed app IDs to the supplied host pipeline. Managed IDs stay
+explicit: a missing or offline provider is an error and cannot fall back to
+the host chooser.
+
+On the app side, `ManagedAppSession` combines a `ChooserApi` with an
+`Arc<dyn GrantVerifier>`. The verifier checks and maps selected paths before
+the session creates a request-bound granted selection. Grant verification
+stays in the app process, where sandbox-visible paths can be checked. The
+daemon's `BackendService` performs common structural and request-ID validation
+for granted results and host-path validation for host results before encoding
+either response.
 
 This keeps portal handling independent of each manager's CLI. Adding a
 manager normally means supplying an executable wrapper that accepts the
