@@ -65,11 +65,12 @@ The crate-level tests cover these boundaries:
 | Configuration | `crates/config/src/config.rs` | Parsing the checked-in example, executor ordering, supported schema version, exact route tables, unknown executor and location rejection, old schema rejection, unique IDs and sort orders, placeholder validation, and invalid display names. |
 | Logging | `crates/logging/src/lib.rs`, `crates/daemon/tests/logging_output.rs`, `crates/config/src/config.rs` | Validation of all five log levels, default `info`, dynamic logger level updates, stderr routing, ANSI-free target and request span fields, and help output remaining on stdout. |
 | Request routing | `crates/routing-protocol/src/lib.rs` | Exact operation matching, ordered candidates, and explicit route misses without fallback to a related operation. |
-| Session channel | `crates/session-channel/src/lib.rs` | Typed Attach, ExecuteTask, and ExecutionResult messages; private bootstrap permissions; same-UID peers; one-time credentials; daemon-to-helper log-level round trip and rejection of missing or unknown levels; dual ID checks; message order; CBOR frame limits; end-to-end task exchange; disabled interaction timeout independent from IPC timeout; and cleanup on completion or cancellation. |
+| Session channel | `crates/session-channel/src/lib.rs`, `app_instance.rs` | Typed helper Attach, ExecuteTask, and ExecutionResult messages; private bootstrap permissions; same-UID peers; one-time helper credentials; log-level validation; dual helper IDs; message order; CBOR limits; end-to-end helper exchange; app registration identity and capabilities; per-request credentials and response replay binding; request/instance ID checks; non-UTF-8 request and result paths; grant failure; deadline timeout and cancellation; and cleanup on shutdown. |
 | Execution location | `crates/execution-location/src/lib.rs` | Placement lookup and host launcher rejection of unsupported placeholders. |
 | Manager process and result contract | `crates/manager/src/adapter.rs` | Operation argument expansion and byte paths; single and multiple NUL-delimited results; exit-status/cancellation agreement; malformed, absent, stale, non-regular, and oversized result files; path count and byte-length limits; and command-start errors. |
-| Terminal UI and prompts | `crates/terminal-ui/src/run.rs`, `prompt.rs` | Exact operation normalization, daemon-provided candidate selection, direct execution for one candidate, menu and cancellation for several, save-name traversal checks, one-based menu choices, invalid-answer retries, and cancellation on `q` or end of input. |
-| Backend request handling | `crates/backend/src/options.rs`, `response.rs`, `service.rs`, `runtime.rs` | Portal option decoding and response encoding; cancellation and empty error results; duplicate handles and concurrency limits; malformed options; route/session/location/helper failure mapping; final result revalidation; and composition of the three providers. |
+| Terminal UI and prompts | `crates/terminal-ui/src/chooser.rs`, `run.rs`, `prompt.rs` | Public chooser driver and interaction API; complete filter and choice values; writable result semantics; Yazi-driver boundary; app-side grant verifier ordering; save-name traversal checks and overwrite handling; exact operation normalization; manager selection and cancellation. |
+| Backend request handling | `crates/backend/src/options.rs`, `response.rs`, `service.rs`, `managed.rs`, `runtime.rs` | Portal option decoding and response encoding; cancellation and empty errors; duplicate handles and concurrency limits; host versus granted result validation; request-bound grant checks; app ID allowlisting; duplicate provider rejection; and no host fallback for missing or offline managed providers. |
+| Daemon injection | `crates/daemon/src/runtime.rs` | Default startup still builds the host runtime; `run_with_options` composes a downstream managed provider registry while leaving config schema and workspace membership unchanged. |
 
 The session-channel crate includes end-to-end Unix transport tests. They run
 a helper client and daemon channel through Attach, ExecuteTask, and
@@ -80,6 +81,13 @@ Rust tests are unit tests in their respective source files.
 The Rust suite checks components and their local contracts. The separate
 deployment checks below exercise D-Bus activation, portal selection, and
 installed artifacts at process boundaries.
+
+The app-instance tests use a local Unix socket to exercise registration,
+authenticated request exchange, app-visible non-UTF-8 result paths, grant
+failure, deadline cancellation, and request/instance ID binding. Backend tests
+exercise managed routing directly and confirm that an offline or missing app
+instance never invokes the host pipeline. The app-side chooser tests cover
+SaveFile target naming without creating the target.
 
 ## Formatting, linting, and policy checks
 

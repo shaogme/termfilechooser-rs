@@ -38,16 +38,16 @@ The workspace crates divide those responsibilities as follows:
 
 | Crate | Responsibility |
 | --- | --- |
-| `domain` | Portal request and result types, Unix byte-preserving local paths, and request/result validation. |
+| `domain` | Portal request and result types, Unix byte-preserving local paths, shared selection limits, host/caller result validation, and grant-bound selections. |
 | `config` | TOML loading, schema validation, executor ordering, and compilation of configured routes. |
 | `logging` | Process logger initialization, stderr formatting, and runtime level updates. |
 | `routing-protocol` | Normalized operation names and the exact-operation router interface. |
-| `session-channel` | Private per-request Unix socket, bootstrap document, bounded CBOR frames, authentication, and task/result messages. |
+| `session-channel` | Private per-request helper transport and authenticated app-instance registration/request channels, bounded CBOR frames, peer credentials, request IDs, and cancellation. |
 | `execution-location` | Execution-location registry and direct launch of the configured host terminal command. |
 | `manager` | Direct executor invocation and parsing of `nul-paths-v1` output. |
-| `terminal-ui` | Helper session, manager selection, prompts, save-name handling, and helper-side result validation. |
-| `backend` | D-Bus FileChooser methods, option decoding, request concurrency, orchestration, and portal response encoding. |
-| `daemon` | Configuration snapshot, runtime wiring, session-bus registration, and process lifetime. |
+| `terminal-ui` | Public chooser driver/interaction API, app-side grant verification flow, helper session, manager selection, prompts, and save-name handling. |
+| `backend` | D-Bus FileChooser methods, option decoding, request concurrency, host/managed provider selection, result validation, and portal response encoding. |
+| `daemon` | Configuration snapshot, injectable provider registry, runtime wiring, session-bus registration, and process lifetime. |
 | `ui` | Small executable entry point for `terminal-ui`. |
 
 ## Request lifecycle
@@ -81,13 +81,14 @@ The workspace crates divide those responsibilities as follows:
    | Multiple directories | `open-multiple-directories` |
    | Save a file (directory-selection stage) | `save-directory` |
 
-   The current `ExactOperationRouter` looks up only that operation. A route
-   miss is an error; for example, a route for `open-directory` is not used for
-   `open-multiple-directories`. The configured executor IDs are ordered by
-   ascending `sort_order`. Application ID is carried in the route query but
-   does not affect the current route table.
+   `CompositePipeline` first checks the explicit managed app ID registry. A
+   configured managed app is sent only to its app-instance provider; a missing
+   or offline instance is an error and never falls back to the host terminal.
+   Other applications use `BackendRuntime`, whose `ExactOperationRouter`
+   looks up only the normalized operation. A route miss is an error; a route
+   for `open-directory` is not used for `open-multiple-directories`.
 
-4. **Chooser start directory and session creation.** The daemon chooses the
+4. **Host chooser start directory and session creation.** The daemon chooses the
    parent of a valid requested `current_file` first, then a valid
    `current_folder`, otherwise the startup-resolved configured fallback
    (`home` or `current`). It creates a private session channel and launches
@@ -152,10 +153,12 @@ encoding after the path passes validation.
 
 Validation happens at more than one boundary by design. The backend validates
 the incoming portal request before routing. The helper validates the request
-it receives and checks manager output before returning it. The backend then
-validates the returned selection independently before it becomes a portal
-success response. This prevents malformed helper data from bypassing portal
-request constraints.
+it receives and checks manager output before returning it. Managed apps use
+their `GrantVerifier` before constructing a grant-bound selection. The backend
+then applies common validation to both result types, applies filesystem
+`metadata` and file/directory checks only to host paths, and independently
+checks the current request ID on granted results before a portal success
+response.
 
 The manager result contract is deliberately small and manager-independent:
 
@@ -231,7 +234,8 @@ The code exposes interfaces for the main replaceable boundaries:
   placement types support that boundary, while configuration currently
   validates only the `host` location.
 - `RequestPipeline` lets the D-Bus-facing service delegate request execution;
-  `BackendRuntime` implements the production pipeline.
+  `BackendRuntime` implements the host pipeline and `CompositePipeline`
+  dispatches configured managed app IDs.
 
 This keeps portal handling independent of each manager's CLI. Adding a
 manager normally means supplying an executable wrapper that accepts the

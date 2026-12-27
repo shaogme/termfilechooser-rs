@@ -2,9 +2,10 @@ use std::{env, error::Error, ffi::OsString, path::PathBuf, sync::Arc, time::Dura
 
 use termfilechooser_backend::{
     BACKEND_BUS_NAME, BackendInterface, BackendRuntime, BackendRuntimeOptions, BackendService,
+    ManagedProviderRegistry,
 };
 use termfilechooser_config::{Config, InitialDirectory};
-use termfilechooser_domain::LocalPath;
+use termfilechooser_domain::{LocalPath, SelectionLimits};
 use termfilechooser_execution_location::{
     ExecutionLocationId, ExecutionLocationRegistry, ExecutionPlacement, HostTerminalLocation,
 };
@@ -29,6 +30,17 @@ enum DaemonCommand {
 }
 
 pub struct Daemon;
+
+#[derive(Default)]
+pub struct DaemonOptions {
+    managed_providers: ManagedProviderRegistry,
+}
+
+impl DaemonOptions {
+    pub fn new(managed_providers: ManagedProviderRegistry) -> Self {
+        Self { managed_providers }
+    }
+}
 
 impl DaemonCommand {
     fn parse(mut arguments: impl Iterator<Item = OsString>) -> Result<Self, Box<dyn Error>> {
@@ -77,8 +89,15 @@ impl Daemon {
                 Ok(())
             }
             DaemonCommand::CheckConfig(path) => Self::check_config(path),
-            DaemonCommand::Serve => Self::run_session(logger).await,
+            DaemonCommand::Serve => Self::run_session(logger, DaemonOptions::default()).await,
         }
+    }
+
+    pub async fn run_with_options(
+        logger: &LoggingHandle,
+        options: DaemonOptions,
+    ) -> Result<(), Box<dyn Error>> {
+        Self::run_session(logger, options).await
     }
 
     fn check_config(path: PathBuf) -> Result<(), Box<dyn Error>> {
@@ -87,7 +106,10 @@ impl Daemon {
         Ok(())
     }
 
-    async fn run_session(logger: &LoggingHandle) -> Result<(), Box<dyn Error>> {
+    async fn run_session(
+        logger: &LoggingHandle,
+        options: DaemonOptions,
+    ) -> Result<(), Box<dyn Error>> {
         let config = Config::load()?;
         logger.set_level(config.log_level())?;
         info!(
@@ -164,15 +186,14 @@ impl Daemon {
                 default_directory: LocalPath::new(default_directory),
                 interaction_timeout_ms: config.interaction_timeout_ms(),
             },
-            limits: TaskLimits {
-                max_uri_count: config.max_uri_count(),
-                max_path_bytes: config.max_path_bytes(),
-            },
+            limits: TaskLimits::new(config.max_uri_count(), config.max_path_bytes()),
             interaction_timeout,
         });
-        let backend = BackendInterface::new(BackendService::new(
+        let pipeline = options.managed_providers.compose(Arc::new(runtime));
+        let backend = BackendInterface::new(BackendService::with_limits(
             config.max_parallel_requests(),
-            Arc::new(runtime),
+            Arc::new(pipeline),
+            SelectionLimits::new(config.max_uri_count(), config.max_path_bytes()),
         ));
         backend.register(&connection).await.inspect_err(|_| {
             error!(

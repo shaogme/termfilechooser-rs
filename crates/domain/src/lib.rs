@@ -10,5 +10,6 @@ pub use request::{
     RequestError, RequestId, RequestMode, RequestOptions, RequestValidator,
 };
 pub use result::{
-    PortalResponseCode, PortalResults, RequestOutcome, ResultValidator, SelectedFiles,
+    GrantValidatedSelection, GrantVerificationError, GrantVerifier, PortalResponseCode,
+    PortalResults, RequestOutcome, ResultValidator, SelectedFiles, SelectionLimits,
 };

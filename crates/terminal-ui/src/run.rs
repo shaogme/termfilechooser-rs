@@ -1,16 +1,14 @@
 use std::{
     env,
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     fs::{self, DirBuilder},
-    io::{ErrorKind, Result as IoResult},
+    io::Result as IoResult,
     os::unix::fs::DirBuilderExt,
-    path::{Path, PathBuf},
+    path::PathBuf,
+    sync::Arc,
 };
 
-use termfilechooser_domain::{
-    ChoiceSelection, LocalPath, PortalRequest, RequestMode, RequestValidator, ResultValidator,
-    SelectedFiles,
-};
+use termfilechooser_domain::{LocalPath, PortalRequest, RequestValidator, SelectionLimits};
 use termfilechooser_logging::LoggingHandle;
 use termfilechooser_manager::{
     ManagerDispatcher, ManagerOperation, ManagerOutcome, ManagerRequest,
@@ -22,19 +20,22 @@ use termfilechooser_session_channel::{
 use tokio::runtime::Builder;
 use tracing::{Instrument, debug, error, info_span, trace, warn};
 
-use crate::prompt::{Prompt, PromptError};
+use crate::{
+    chooser::{ChooserApi, ChooserDriver, ChooserError, ChooserOutcome},
+    prompt::{Prompt, PromptError, TerminalChooserInteraction},
+};
 
 struct UiArguments {
     bootstrap_path: PathBuf,
 }
 
-struct PromptSelections {
-    selected_filter: Option<String>,
-    choices: Vec<ChoiceSelection>,
-}
-
 struct ResultWorkspace {
     directory: PathBuf,
+}
+
+struct HostManagerDriver {
+    candidates: Vec<ExecutorCandidate>,
+    default_directory: PathBuf,
 }
 
 pub(super) enum ManagerCandidateSelection {
@@ -156,81 +157,26 @@ impl UiRunner {
     fn execute_task(task: ExecuteTask) -> ExecutionResult {
         println!("{}", Self::safe_display(&task.request.title));
         println!("Application: {}", Self::safe_display(&task.request.app_id));
-        if task.candidates.is_empty() {
-            return ExecutionResult::Failed(ExecutionErrorCode::InvalidTask);
+        let chooser = ChooserApi::new(
+            Arc::new(HostManagerDriver {
+                candidates: task.candidates,
+                default_directory: task.chooser.default_directory.into_path_buf(),
+            }),
+            Arc::new(TerminalChooserInteraction),
+            task.limits,
+        );
+        match chooser.choose(&task.request) {
+            Ok(ChooserOutcome::Selected(selection)) => ExecutionResult::Selected(selection),
+            Ok(ChooserOutcome::Cancelled) | Err(ChooserError::Cancelled) => {
+                ExecutionResult::Cancelled
+            }
+            Err(ChooserError::InteractionFailed | ChooserError::InvalidSelection) => {
+                ExecutionResult::Failed(ExecutionErrorCode::InvalidTask)
+            }
+            Err(ChooserError::DriverFailed) => {
+                ExecutionResult::Failed(ExecutionErrorCode::ManagerFailed)
+            }
         }
-        let workspace = match ResultWorkspace::create(task.request.request_id.as_str()) {
-            Ok(workspace) => workspace,
-            Err(_) => return ExecutionResult::Failed(ExecutionErrorCode::Internal),
-        };
-        let manager_request = ManagerRequest {
-            start_directory: task.chooser.default_directory.as_path().to_path_buf(),
-            result_path: workspace.directory.join("manager-result"),
-            operation: Self::manager_operation(&task.request),
-        };
-        let selected_index = match Self::select_candidate(&task.candidates) {
-            ManagerCandidateSelection::Unsupported => {
-                return ExecutionResult::Failed(ExecutionErrorCode::InvalidTask);
-            }
-            ManagerCandidateSelection::Cancelled => return ExecutionResult::Cancelled,
-            ManagerCandidateSelection::Invalid => {
-                return ExecutionResult::Failed(ExecutionErrorCode::InvalidTask);
-            }
-            ManagerCandidateSelection::Selected(index) => index,
-        };
-        let candidate = &task.candidates[selected_index];
-        debug!(executor_id = %candidate.id, "manager selected");
-        let manager = match ManagerDispatcher::new(
-            candidate,
-            task.limits.max_uri_count,
-            task.limits.max_path_bytes,
-        ) {
-            Ok(manager) => manager,
-            Err(error) => {
-                error!(
-                    executor_id = %candidate.id,
-                    error_code = error.code(),
-                    "manager configuration was rejected"
-                );
-                return ExecutionResult::Failed(ExecutionErrorCode::ManagerFailed);
-            }
-        };
-        let outcome = match manager.run(&manager_request) {
-            Ok(outcome) => outcome,
-            Err(_) => return ExecutionResult::Failed(ExecutionErrorCode::ManagerFailed),
-        };
-        if outcome == ManagerOutcome::Cancelled {
-            return ExecutionResult::Cancelled;
-        }
-        let selections = match Self::prompt_selections(&task.request) {
-            Ok(selections) => selections,
-            Err(PromptError::InputClosed) => {
-                debug!("terminal prompt cancelled");
-                return ExecutionResult::Cancelled;
-            }
-            Err(_) => {
-                warn!(error_code = "prompt_failed", "terminal prompt failed");
-                return ExecutionResult::Failed(ExecutionErrorCode::InvalidTask);
-            }
-        };
-        let paths = match Self::selected_paths(&task.request, outcome) {
-            Ok(Some(paths)) => paths,
-            Ok(None) => return ExecutionResult::Cancelled,
-            Err(code) => return ExecutionResult::Failed(code),
-        };
-        let selected = SelectedFiles {
-            paths,
-            selected_filter: selections.selected_filter,
-            choices: selections.choices,
-            writable: match task.request.mode {
-                RequestMode::OpenFile => Some(task.request.options.writable),
-                RequestMode::SaveFile => None,
-            },
-        };
-        if ResultValidator::validate(&task.request, selected.clone()).is_err() {
-            return ExecutionResult::Failed(ExecutionErrorCode::ManagerFailed);
-        }
-        ExecutionResult::Selected(selected)
     }
 
     fn manager_operation(request: &PortalRequest) -> ManagerOperation {
@@ -284,99 +230,55 @@ impl UiRunner {
         }
     }
 
-    fn prompt_selections(request: &PortalRequest) -> Result<PromptSelections, PromptError> {
-        Ok(PromptSelections {
-            selected_filter: Prompt::choose_filter(request)?,
-            choices: Prompt::choose_choices(request)?,
-        })
-    }
-
-    fn selected_paths(
-        request: &PortalRequest,
-        outcome: ManagerOutcome,
-    ) -> Result<Option<Vec<LocalPath>>, ExecutionErrorCode> {
-        let ManagerOutcome::Selected(mut paths) = outcome else {
-            return Ok(None);
-        };
-        if request.mode == RequestMode::OpenFile {
-            return Ok(Some(paths));
-        }
-        if paths.len() != 1 || !paths[0].as_path().is_dir() {
-            return Err(ExecutionErrorCode::ManagerFailed);
-        }
-        let directory = paths.remove(0).into_path_buf();
-        let default_name = request.options.current_name.as_deref().or_else(|| {
-            request
-                .options
-                .current_file
-                .as_ref()?
-                .as_path()
-                .file_name()?
-                .to_str()
-        });
-        let name = match Prompt::save_name(default_name) {
-            Ok(name) => name,
-            Err(PromptError::InputClosed) => {
-                debug!("save name prompt cancelled");
-                return Ok(None);
-            }
-            Err(_) => {
-                warn!(
-                    error_code = "save_name_prompt_failed",
-                    "save name prompt failed"
-                );
-                return Err(ExecutionErrorCode::InvalidTask);
-            }
-        };
-        let target = Self::save_target(&directory, &name)?;
-        match fs::symlink_metadata(&target) {
-            Ok(metadata) if !metadata.file_type().is_file() => {
-                return Err(ExecutionErrorCode::ManagerFailed);
-            }
-            Ok(_) => {
-                let display = target.to_string_lossy();
-                match Prompt::confirm_overwrite(&display) {
-                    Ok(true) => {}
-                    Ok(false) | Err(PromptError::InputClosed) => {
-                        debug!("overwrite confirmation cancelled");
-                        return Ok(None);
-                    }
-                    Err(_) => {
-                        warn!(
-                            error_code = "overwrite_prompt_failed",
-                            "overwrite confirmation failed"
-                        );
-                        return Err(ExecutionErrorCode::InvalidTask);
-                    }
-                }
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(_) => return Err(ExecutionErrorCode::ManagerFailed),
-        }
-        Ok(Some(vec![LocalPath::new(target)]))
-    }
-
-    fn save_target(directory: &Path, name: &str) -> Result<PathBuf, ExecutionErrorCode> {
-        let name_path = Path::new(name);
-        let Some(file_name) = name_path.file_name() else {
-            return Err(ExecutionErrorCode::InvalidTask);
-        };
-        if name.is_empty()
-            || name == "."
-            || name == ".."
-            || name_path.is_absolute()
-            || file_name != OsStr::new(name)
-        {
-            return Err(ExecutionErrorCode::InvalidTask);
-        }
-        Ok(directory.join(OsString::from(name)))
-    }
-
     fn safe_display(text: &str) -> String {
         text.chars()
             .filter(|character| !character.is_control())
             .take(256)
             .collect()
+    }
+}
+
+impl ChooserDriver for HostManagerDriver {
+    fn choose_paths(
+        &self,
+        request: &PortalRequest,
+        limits: SelectionLimits,
+    ) -> Result<Option<Vec<LocalPath>>, ChooserError> {
+        let workspace = ResultWorkspace::create(request.request_id.as_str())
+            .map_err(|_| ChooserError::DriverFailed)?;
+        let manager_request = ManagerRequest {
+            start_directory: self.default_directory.clone(),
+            result_path: workspace.directory.join("manager-result"),
+            operation: UiRunner::manager_operation(request),
+        };
+        let selected_index = match UiRunner::select_candidate(&self.candidates) {
+            ManagerCandidateSelection::Unsupported => return Err(ChooserError::InvalidSelection),
+            ManagerCandidateSelection::Cancelled => return Err(ChooserError::Cancelled),
+            ManagerCandidateSelection::Invalid => return Err(ChooserError::InteractionFailed),
+            ManagerCandidateSelection::Selected(index) => index,
+        };
+        let candidate = self
+            .candidates
+            .get(selected_index)
+            .ok_or(ChooserError::InvalidSelection)?;
+        debug!(executor_id = %candidate.id, "manager selected");
+        let manager =
+            ManagerDispatcher::new(candidate, limits.max_uri_count(), limits.max_path_bytes())
+                .map_err(|error| {
+                    error!(
+                        executor_id = %candidate.id,
+                        error_code = error.code(),
+                        "manager configuration was rejected"
+                    );
+                    ChooserError::DriverFailed
+                })?;
+        match manager
+            .run(&manager_request)
+            .map_err(|_| ChooserError::DriverFailed)?
+        {
+            ManagerOutcome::Selected(paths) => Ok(Some(paths)),
+            ManagerOutcome::Cancelled => Err(ChooserError::Cancelled),
+        }
     }
 }
 
@@ -403,18 +305,92 @@ mod tests {
         fs,
         os::unix::fs::PermissionsExt,
         path::{Path, PathBuf},
+        sync::Arc,
         time::{SystemTime, UNIX_EPOCH},
     };
 
     use super::{ManagerCandidateSelection, UiRunner};
+    use crate::{
+        ChooserApi, ChooserDriver, ChooserError, ChooserInteraction, ChooserOutcome,
+        ManagedAppSession,
+    };
     use termfilechooser_domain::{
-        LocalPath, PortalRequest, RequestId, RequestMode, RequestOptions,
+        Choice, ChoiceOption, ChoiceSelection, FileFilter, FilterKind, FilterRule,
+        GrantVerificationError, GrantVerifier, LocalPath, PortalRequest, RequestId, RequestMode,
+        RequestOptions, SelectedFiles, SelectionLimits,
     };
     use termfilechooser_routing_protocol::RequestOperation;
     use termfilechooser_session_channel::{
-        ChooserSettings, ExecuteTask, ExecutionErrorCode, ExecutionResult, ExecutorCandidate,
-        TaskLimits,
+        ChooserSettings, ExecuteTask, ExecutionResult, ExecutorCandidate, TaskLimits,
     };
+
+    struct IdentityGrantVerifier;
+
+    impl GrantVerifier for IdentityGrantVerifier {
+        fn verify_and_map(
+            &self,
+            _request: &PortalRequest,
+            candidates: &[LocalPath],
+        ) -> Result<Vec<LocalPath>, GrantVerificationError> {
+            Ok(candidates.to_vec())
+        }
+    }
+
+    struct FixedChooserDriver {
+        paths: Vec<LocalPath>,
+    }
+
+    struct FixedChooserInteraction {
+        save_name: String,
+    }
+
+    impl ChooserDriver for FixedChooserDriver {
+        fn choose_paths(
+            &self,
+            _request: &PortalRequest,
+            _limits: SelectionLimits,
+        ) -> Result<Option<Vec<LocalPath>>, ChooserError> {
+            Ok(Some(self.paths.clone()))
+        }
+    }
+
+    impl ChooserInteraction for FixedChooserInteraction {
+        fn select_filter(&self, request: &PortalRequest) -> Result<Option<String>, ChooserError> {
+            Ok(request.options.current_filter.clone())
+        }
+
+        fn select_choices(
+            &self,
+            request: &PortalRequest,
+        ) -> Result<Vec<ChoiceSelection>, ChooserError> {
+            Ok(request
+                .options
+                .choices
+                .iter()
+                .filter_map(|choice| {
+                    choice
+                        .initial_selection
+                        .as_ref()
+                        .map(|value| ChoiceSelection {
+                            id: choice.id.clone(),
+                            value: value.clone(),
+                        })
+                })
+                .collect())
+        }
+
+        fn save_name(
+            &self,
+            _request: &PortalRequest,
+            _directory: &LocalPath,
+        ) -> Result<Option<String>, ChooserError> {
+            Ok(Some(self.save_name.clone()))
+        }
+
+        fn confirm_overwrite(&self, _target: &LocalPath) -> Result<bool, ChooserError> {
+            Ok(true)
+        }
+    }
 
     fn temporary_directory() -> PathBuf {
         let stamp = SystemTime::now()
@@ -473,19 +449,42 @@ mod tests {
     }
 
     #[test]
-    fn save_target_rejects_parent_traversal_and_absolute_names() {
-        assert_eq!(
-            UiRunner::save_target(Path::new("/tmp"), "../escape"),
-            Err(ExecutionErrorCode::InvalidTask)
+    fn public_chooser_api_validates_save_names_and_leaves_new_targets_uncreated() {
+        let directory = temporary_directory();
+        let mut request = open_request();
+        request.mode = RequestMode::SaveFile;
+        let chooser = ChooserApi::new(
+            Arc::new(FixedChooserDriver {
+                paths: vec![LocalPath::new(&directory)],
+            }),
+            Arc::new(FixedChooserInteraction {
+                save_name: "good name #$.txt".to_owned(),
+            }),
+            TaskLimits::new(4, 4096),
+        );
+        let ChooserOutcome::Selected(selection) = chooser
+            .choose(&request)
+            .expect("valid save selection should pass")
+        else {
+            panic!("save selection should not be cancelled");
+        };
+        let target = directory.join("good name #$.txt");
+        assert_eq!(selection.paths, vec![LocalPath::new(&target)]);
+        assert!(!target.exists());
+        fs::remove_dir_all(directory).expect("temporary directory should be removed");
+
+        let invalid = ChooserApi::new(
+            Arc::new(FixedChooserDriver {
+                paths: vec![LocalPath::new("/tmp")],
+            }),
+            Arc::new(FixedChooserInteraction {
+                save_name: "../escape".to_owned(),
+            }),
+            TaskLimits::default(),
         );
         assert_eq!(
-            UiRunner::save_target(Path::new("/tmp"), "/tmp/escape"),
-            Err(ExecutionErrorCode::InvalidTask)
-        );
-        assert_eq!(
-            UiRunner::save_target(Path::new("/tmp"), "good name #$.txt")
-                .expect("regular file name should be accepted"),
-            Path::new("/tmp/good name #$.txt")
+            invalid.choose(&request),
+            Err(ChooserError::InvalidSelection)
         );
     }
 
@@ -510,6 +509,83 @@ mod tests {
     }
 
     #[test]
+    fn public_chooser_api_preserves_filter_choices_writable_and_caller_paths() {
+        let mut request = open_request();
+        request.options.writable = true;
+        request.options.filters.push(FileFilter {
+            id: "text".to_owned(),
+            name: "Text files".to_owned(),
+            rules: vec![FilterRule {
+                kind: FilterKind::Glob,
+                value: "*.txt".to_owned(),
+            }],
+        });
+        request.options.current_filter = Some("text".to_owned());
+        request.options.choices.push(Choice {
+            id: "encoding".to_owned(),
+            label: "Encoding".to_owned(),
+            options: vec![ChoiceOption {
+                id: "utf8".to_owned(),
+                label: "UTF-8".to_owned(),
+            }],
+            initial_selection: Some("utf8".to_owned()),
+        });
+        let chooser = ChooserApi::new(
+            Arc::new(FixedChooserDriver {
+                paths: vec![LocalPath::new("/app-sandbox/invisible-to-host.txt")],
+            }),
+            Arc::new(FixedChooserInteraction {
+                save_name: "unused".to_owned(),
+            }),
+            TaskLimits::default(),
+        );
+        let ChooserOutcome::Selected(selection) = chooser
+            .choose(&request)
+            .expect("app-visible path should pass path-independent validation")
+        else {
+            panic!("chooser should return a selection");
+        };
+        assert_eq!(selection.selected_filter.as_deref(), Some("text"));
+        assert_eq!(selection.choices[0].value, "utf8");
+        assert_eq!(selection.writable, Some(true));
+    }
+
+    #[test]
+    fn managed_app_session_checks_mapped_types_in_the_application_namespace() {
+        let directory = temporary_directory();
+        let file = directory.join("visible.txt");
+        fs::write(&file, b"visible").expect("app-visible file should be created");
+        let chooser = ChooserApi::new(
+            Arc::new(FixedChooserDriver { paths: Vec::new() }),
+            Arc::new(FixedChooserInteraction {
+                save_name: String::new(),
+            }),
+            SelectionLimits::default(),
+        );
+        let session = ManagedAppSession::new(
+            chooser,
+            Arc::new(IdentityGrantVerifier),
+            SelectionLimits::default(),
+        );
+        let request = open_request();
+        let selected = SelectedFiles {
+            paths: vec![LocalPath::new(&file)],
+            selected_filter: None,
+            choices: Vec::new(),
+            writable: Some(false),
+        };
+        assert!(session.validate_grant(&request, selected.clone()).is_ok());
+
+        let mut directory_request = request;
+        directory_request.options.directory = true;
+        assert_eq!(
+            session.validate_grant(&directory_request, selected),
+            Err(GrantVerificationError::InvalidSelection)
+        );
+        fs::remove_dir_all(directory).expect("temporary directory should be removed");
+    }
+
+    #[test]
     fn helper_uses_the_executor_candidates_and_task_limits_without_loading_config() {
         let directory = temporary_directory();
         let executable_path = directory.join("manager");
@@ -530,10 +606,7 @@ mod tests {
                 default_directory: LocalPath::new(&directory),
                 interaction_timeout_ms: 0,
             },
-            limits: TaskLimits {
-                max_uri_count: 1,
-                max_path_bytes: 4096,
-            },
+            limits: TaskLimits::new(1, 4096),
         });
         assert!(matches!(result, ExecutionResult::Selected(_)));
         fs::remove_dir_all(directory).expect("temporary directory should be removed");

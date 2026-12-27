@@ -4,7 +4,9 @@ use std::{
     io::{self, Write},
 };
 
-use termfilechooser_domain::{ChoiceSelection, FileFilter, PortalRequest};
+use termfilechooser_domain::{ChoiceSelection, FileFilter, LocalPath, PortalRequest};
+
+use crate::chooser::{ChooserError, ChooserInteraction};
 
 #[derive(Debug)]
 pub(super) enum PromptError {
@@ -20,6 +22,57 @@ pub(super) enum ManagerMenuAnswer {
 }
 
 pub(super) struct Prompt;
+
+pub struct TerminalChooserInteraction;
+
+impl ChooserInteraction for TerminalChooserInteraction {
+    fn select_filter(&self, request: &PortalRequest) -> Result<Option<String>, ChooserError> {
+        Prompt::choose_filter(request).map_err(Self::map_error)
+    }
+
+    fn select_choices(
+        &self,
+        request: &PortalRequest,
+    ) -> Result<Vec<ChoiceSelection>, ChooserError> {
+        Prompt::choose_choices(request).map_err(Self::map_error)
+    }
+
+    fn save_name(
+        &self,
+        request: &PortalRequest,
+        directory: &LocalPath,
+    ) -> Result<Option<String>, ChooserError> {
+        let default = request.options.current_name.as_deref().or_else(|| {
+            request
+                .options
+                .current_file
+                .as_ref()?
+                .as_path()
+                .file_name()?
+                .to_str()
+        });
+        println!("Saving in {}", directory.as_path().display());
+        Prompt::save_name(default)
+            .map(Some)
+            .map_err(Self::map_error)
+    }
+
+    fn confirm_overwrite(&self, target: &LocalPath) -> Result<bool, ChooserError> {
+        let display = target.as_path().to_string_lossy();
+        Prompt::confirm_overwrite(&display).map_err(Self::map_error)
+    }
+}
+
+impl TerminalChooserInteraction {
+    fn map_error(error: PromptError) -> ChooserError {
+        match error {
+            PromptError::InputClosed => ChooserError::Cancelled,
+            PromptError::InputFailed | PromptError::InvalidAnswer => {
+                ChooserError::InteractionFailed
+            }
+        }
+    }
+}
 
 impl Prompt {
     pub(super) fn choose_manager(managers: &[(&str, &str)]) -> Result<Option<usize>, PromptError> {

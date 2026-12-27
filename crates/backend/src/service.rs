@@ -8,11 +8,12 @@ use std::{
 };
 
 use termfilechooser_domain::{
-    PortalRequest, RequestError, RequestMode, RequestOutcome, RequestValidator, ResultValidator,
+    GrantValidatedSelection, PortalRequest, RequestError, RequestMode, RequestOutcome,
+    RequestValidator, ResultValidator, SelectedFiles, SelectionLimits,
 };
 use termfilechooser_execution_location::ExecutionLocationError;
 use termfilechooser_routing_protocol::RequestOperation;
-use termfilechooser_session_channel::{ExecutionErrorCode, ExecutionResult, SessionChannelError};
+use termfilechooser_session_channel::SessionChannelError;
 use tokio::sync::Semaphore;
 use tracing::{Instrument, debug, info_span, warn};
 use zbus::zvariant::OwnedValue;
@@ -22,6 +23,11 @@ use crate::{options::PortalOptionDecoder, response::PortalResponseEncoder};
 #[derive(Debug)]
 pub enum RequestExecutionError {
     NoRoute(RequestOperation),
+    ProviderNotRegistered(String),
+    AppInstanceOffline(String),
+    GrantDenied,
+    ProtocolError,
+    Timeout,
     SessionChannel(SessionChannelError),
     ExecutionLocation(ExecutionLocationError),
     LocationNotFound(String),
@@ -29,11 +35,58 @@ pub enum RequestExecutionError {
     HelperExited,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PipelineOutcome {
+    SelectedHost(SelectedFiles),
+    SelectedGranted(GrantValidatedSelection),
+    Cancelled,
+    Failed(RequestError),
+}
+
 pub type RequestFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<ExecutionResult, RequestExecutionError>> + Send + 'a>>;
+    Pin<Box<dyn Future<Output = Result<PipelineOutcome, RequestExecutionError>> + Send + 'a>>;
 
 pub trait RequestPipeline: Send + Sync + 'static {
     fn execute(&self, request: PortalRequest) -> RequestFuture<'_>;
+}
+
+pub struct CompositePipeline {
+    host: Arc<dyn RequestPipeline>,
+    managed_app_ids: HashSet<String>,
+    managed_providers: HashMap<String, Arc<dyn RequestPipeline>>,
+}
+
+impl CompositePipeline {
+    pub fn new(
+        host: Arc<dyn RequestPipeline>,
+        managed_app_ids: impl IntoIterator<Item = String>,
+        managed_providers: HashMap<String, Arc<dyn RequestPipeline>>,
+    ) -> Self {
+        Self {
+            host,
+            managed_app_ids: managed_app_ids.into_iter().collect(),
+            managed_providers,
+        }
+    }
+
+    pub fn execute_request(&self, request: PortalRequest) -> RequestFuture<'_> {
+        if self.managed_app_ids.contains(&request.app_id) {
+            if let Some(provider) = self.managed_providers.get(&request.app_id) {
+                return provider.execute(request);
+            }
+            let app_id = request.app_id;
+            return Box::pin(
+                async move { Err(RequestExecutionError::ProviderNotRegistered(app_id)) },
+            );
+        }
+        self.host.execute(request)
+    }
+}
+
+impl RequestPipeline for CompositePipeline {
+    fn execute(&self, request: PortalRequest) -> RequestFuture<'_> {
+        self.execute_request(request)
+    }
 }
 
 impl Display for RequestExecutionError {
@@ -46,6 +99,18 @@ impl Display for RequestExecutionError {
                     operation.as_str()
                 )
             }
+            Self::ProviderNotRegistered(app_id) => {
+                write!(
+                    formatter,
+                    "managed provider for '{app_id}' is not registered"
+                )
+            }
+            Self::AppInstanceOffline(app_id) => {
+                write!(formatter, "managed app instance for '{app_id}' is offline")
+            }
+            Self::GrantDenied => formatter.write_str("application grant verification failed"),
+            Self::ProtocolError => formatter.write_str("managed app session protocol failed"),
+            Self::Timeout => formatter.write_str("managed app request timed out"),
             Self::SessionChannel(error) => write!(formatter, "session channel failed: {error}"),
             Self::ExecutionLocation(error) => {
                 write!(formatter, "execution location failed: {error}")
@@ -66,6 +131,7 @@ impl StdError for RequestExecutionError {}
 #[derive(Clone)]
 pub struct BackendService {
     pipeline: Arc<dyn RequestPipeline>,
+    limits: SelectionLimits,
     permits: Arc<Semaphore>,
     active_handles: Arc<Mutex<HashSet<String>>>,
 }
@@ -86,8 +152,17 @@ struct ActiveHandleGuard {
 
 impl BackendService {
     pub fn new(max_parallel_requests: usize, pipeline: Arc<dyn RequestPipeline>) -> Self {
+        Self::with_limits(max_parallel_requests, pipeline, SelectionLimits::default())
+    }
+
+    pub fn with_limits(
+        max_parallel_requests: usize,
+        pipeline: Arc<dyn RequestPipeline>,
+        limits: SelectionLimits,
+    ) -> Self {
         Self {
             pipeline,
+            limits,
             permits: Arc::new(Semaphore::new(max_parallel_requests.clamp(1, 64))),
             active_handles: Arc::new(Mutex::new(HashSet::new())),
         }
@@ -148,7 +223,7 @@ impl BackendService {
             .instrument(span)
             .await
         {
-            Ok(result) => Self::validated_outcome(&request, result),
+            Ok(result) => Self::validated_outcome(&request, result, self.limits),
             Err(error) => Self::pipeline_failure(error),
         };
         let response = PortalResponseEncoder::encode(outcome);
@@ -173,10 +248,14 @@ impl BackendService {
         })
     }
 
-    fn validated_outcome(request: &PortalRequest, result: ExecutionResult) -> RequestOutcome {
+    fn validated_outcome(
+        request: &PortalRequest,
+        result: PipelineOutcome,
+        limits: SelectionLimits,
+    ) -> RequestOutcome {
         match result {
-            ExecutionResult::Selected(selected) => {
-                match ResultValidator::validate(request, selected) {
+            PipelineOutcome::SelectedHost(selected) => {
+                match ResultValidator::validate_host(request, selected, limits) {
                     Ok(results) => RequestOutcome::Success(results),
                     Err(error) => {
                         warn!(
@@ -188,13 +267,21 @@ impl BackendService {
                     }
                 }
             }
-            ExecutionResult::Cancelled => RequestOutcome::Cancelled,
-            ExecutionResult::Failed(ExecutionErrorCode::InvalidTask) => {
-                RequestOutcome::Failed(RequestError::InvalidOptions)
+            PipelineOutcome::SelectedGranted(selected) => {
+                match ResultValidator::validate_granted(request, selected, limits) {
+                    Ok(results) => RequestOutcome::Success(results),
+                    Err(error) => {
+                        warn!(
+                            request_id = %request.request_id.as_str(),
+                            error_code = "grant_result_validation_failed",
+                            "managed result rejected"
+                        );
+                        RequestOutcome::Failed(error)
+                    }
+                }
             }
-            ExecutionResult::Failed(
-                ExecutionErrorCode::ManagerFailed | ExecutionErrorCode::Internal,
-            ) => RequestOutcome::Failed(RequestError::InvalidSelection),
+            PipelineOutcome::Cancelled => RequestOutcome::Cancelled,
+            PipelineOutcome::Failed(error) => RequestOutcome::Failed(error),
         }
     }
 
@@ -203,7 +290,12 @@ impl BackendService {
             RequestExecutionError::NoRoute(_) => {
                 RequestOutcome::Failed(RequestError::UnsupportedSelection)
             }
-            RequestExecutionError::SessionChannel(_)
+            RequestExecutionError::ProviderNotRegistered(_)
+            | RequestExecutionError::AppInstanceOffline(_)
+            | RequestExecutionError::GrantDenied
+            | RequestExecutionError::ProtocolError
+            | RequestExecutionError::Timeout
+            | RequestExecutionError::SessionChannel(_)
             | RequestExecutionError::ExecutionLocation(_)
             | RequestExecutionError::LocationNotFound(_)
             | RequestExecutionError::ExecutorCatalogMismatch(_)
@@ -225,6 +317,7 @@ impl Drop for ActiveHandleGuard {
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::HashMap,
         env::temp_dir,
         fs,
         future::pending,
@@ -236,19 +329,21 @@ mod tests {
     };
 
     use termfilechooser_domain::{
-        ChoiceSelection, LocalPath, PortalRequest, PortalResponseCode, RequestError, RequestId,
-        RequestMode, RequestOutcome, SelectedFiles,
+        ChoiceSelection, GrantValidatedSelection, GrantVerificationError, GrantVerifier, LocalPath,
+        PortalRequest, PortalResponseCode, RequestError, RequestId, RequestMode, RequestOutcome,
+        SelectedFiles, SelectionLimits,
     };
     use termfilechooser_execution_location::ExecutionLocationError;
     use termfilechooser_routing_protocol::RequestOperation;
-    use termfilechooser_session_channel::{ExecutionResult, SessionChannelError};
+    use termfilechooser_session_channel::SessionChannelError;
     use tokio::{spawn, task::yield_now};
     use zbus::zvariant::{OwnedValue, Value};
 
-    use crate::response::PortalResponseEncoder;
+    use crate::{options::PortalOptionDecoder, response::PortalResponseEncoder};
 
     use super::{
-        BackendInvocation, BackendService, RequestExecutionError, RequestFuture, RequestPipeline,
+        BackendInvocation, BackendService, CompositePipeline, PipelineOutcome,
+        RequestExecutionError, RequestFuture, RequestPipeline,
     };
 
     struct CountingPipeline {
@@ -263,10 +358,24 @@ mod tests {
         selection: SelectedFiles,
     }
 
+    struct OfflinePipeline;
+
+    struct IdentityVerifier;
+
+    impl GrantVerifier for IdentityVerifier {
+        fn verify_and_map(
+            &self,
+            _request: &PortalRequest,
+            candidates: &[LocalPath],
+        ) -> Result<Vec<LocalPath>, GrantVerificationError> {
+            Ok(candidates.to_vec())
+        }
+    }
+
     impl RequestPipeline for CountingPipeline {
         fn execute(&self, _request: PortalRequest) -> RequestFuture<'_> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { Ok(ExecutionResult::Cancelled) })
+            Box::pin(async { Ok(PipelineOutcome::Cancelled) })
         }
     }
 
@@ -280,7 +389,17 @@ mod tests {
     impl RequestPipeline for SelectedPipeline {
         fn execute(&self, _request: PortalRequest) -> RequestFuture<'_> {
             let selection = self.selection.clone();
-            Box::pin(async move { Ok(ExecutionResult::Selected(selection)) })
+            Box::pin(async move { Ok(PipelineOutcome::SelectedHost(selection)) })
+        }
+    }
+
+    impl RequestPipeline for OfflinePipeline {
+        fn execute(&self, _request: PortalRequest) -> RequestFuture<'_> {
+            Box::pin(async {
+                Err(RequestExecutionError::AppInstanceOffline(
+                    "test.app".to_owned(),
+                ))
+            })
         }
     }
 
@@ -447,6 +566,72 @@ mod tests {
         assert!(!saved.1.contains_key("writable"));
         assert!(!save_target.exists());
         fs::remove_dir_all(directory).expect("test directory should be removed");
+    }
+
+    #[tokio::test]
+    async fn managed_app_routing_has_no_host_fallback_when_provider_is_missing_or_offline() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let host: Arc<dyn RequestPipeline> = Arc::new(CountingPipeline {
+            calls: Arc::clone(&calls),
+        });
+        let request = PortalOptionDecoder::decode(invocation("/request/managed"))
+            .expect("request options should decode");
+        let no_provider =
+            CompositePipeline::new(Arc::clone(&host), [request.app_id.clone()], HashMap::new());
+        assert!(matches!(
+            no_provider.execute(request.clone()).await,
+            Err(RequestExecutionError::ProviderNotRegistered(_))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let providers: HashMap<String, Arc<dyn RequestPipeline>> = HashMap::from([(
+            request.app_id.clone(),
+            Arc::new(OfflinePipeline) as Arc<dyn RequestPipeline>,
+        )]);
+        let offline =
+            CompositePipeline::new(Arc::clone(&host), [request.app_id.clone()], providers);
+        assert!(matches!(
+            offline.execute(request).await,
+            Err(RequestExecutionError::AppInstanceOffline(_))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let mut unmanaged = PortalOptionDecoder::decode(invocation("/request/host"))
+            .expect("request options should decode");
+        unmanaged.app_id = "other.app".to_owned();
+        let result = offline.execute(unmanaged).await;
+        assert!(matches!(result, Ok(PipelineOutcome::Cancelled)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn backend_encodes_granted_app_visible_paths_without_host_metadata() {
+        let request = PortalOptionDecoder::decode(invocation("/request/grant"))
+            .expect("request options should decode");
+        let selection = SelectedFiles {
+            paths: vec![LocalPath::from_bytes(
+                b"/sandbox/path-hidden-from-host\xff".to_vec(),
+            )],
+            selected_filter: None,
+            choices: Vec::new(),
+            writable: Some(false),
+        };
+        let granted = GrantValidatedSelection::verify(
+            &request,
+            selection,
+            &IdentityVerifier,
+            SelectionLimits::default(),
+        )
+        .expect("grant verifier should validate the app-visible path");
+        let outcome = BackendService::validated_outcome(
+            &request,
+            PipelineOutcome::SelectedGranted(granted),
+            SelectionLimits::default(),
+        );
+        let RequestOutcome::Success(results) = outcome else {
+            panic!("grant-validated path should become a portal success");
+        };
+        assert!(results.uris[0].contains("%FF"));
     }
 
     #[tokio::test]

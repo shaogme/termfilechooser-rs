@@ -30,11 +30,31 @@ returns the selection to the application as local `file://` URIs.
   directory, request limits, and timeouts.
 - Preserves Unix path bytes through the manager and helper protocols, including
   non-UTF-8 file names.
+- Exposes an app-side chooser and managed-provider API for sandbox-visible
+  paths after an application grant verifier approves the selection.
 - Keeps portal handling independent of manager-specific command-line syntax.
 
 The project does not include a file manager or a graphical chooser. You must
 configure at least one manager command that can implement the result protocol
 described below.
+
+## Integrate an app-side sandbox chooser
+
+Downstream applications can use the public APIs in the existing workspace
+crates to run a chooser in the application sandbox, verify file grants, and
+return application-visible paths through the portal backend. The host daemon
+accepts a managed provider registry through `Daemon::run_with_options`; each
+managed app ID is sent only to its registered provider. An offline provider or
+grant failure returns a portal error and never starts the host chooser.
+
+The app-side `ChooserApi` accepts a chooser driver and interaction provider.
+`ManagedAppSession` runs the configured `GrantVerifier` before it creates a
+request-bound selection. Unix sockets use a private endpoint, peer credentials,
+an instance credential, a fresh per-request credential, bounded CBOR frames,
+and request/instance ID checks. A downstream transport can implement
+`AppInstanceChannel` when the sandbox needs an inherited socket or connection
+broker. See [App-sandbox integration](docs/support.md#app-sandbox-integration)
+for the API flow and trust boundary.
 
 ## Requirements
 

@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use termfilechooser_domain::{LocalPath, PortalRequest};
+use termfilechooser_domain::{LocalPath, PortalRequest, RequestError};
 use termfilechooser_execution_location::{
     ExecutionHandle, ExecutionLocationRegistry, ExecutionPlacement, LaunchRequest,
 };
@@ -13,13 +13,13 @@ use termfilechooser_routing_protocol::{
     RequestOperation, RequestRouter, RouteDecision, RouteQuery, RouteTable,
 };
 use termfilechooser_session_channel::{
-    ChooserSettings, ExecuteTask, ExecutionResult, ExecutorCandidate, SessionChannel,
-    SessionChannelFactory, TaskLimits,
+    ChooserSettings, ExecuteTask, ExecutionErrorCode, ExecutionResult, ExecutorCandidate,
+    SessionChannel, SessionChannelFactory, TaskLimits,
 };
 use tokio::{pin, select, time::timeout};
 use tracing::{debug, error, trace, warn};
 
-use crate::service::{RequestExecutionError, RequestFuture, RequestPipeline};
+use crate::service::{PipelineOutcome, RequestExecutionError, RequestFuture, RequestPipeline};
 
 pub struct BackendRuntimeOptions {
     pub router: Arc<dyn RequestRouter>,
@@ -137,7 +137,7 @@ impl BackendRuntime {
             chooser: Self::resolve_chooser(&request, &self.chooser),
             request,
             candidates,
-            limits: self.limits.clone(),
+            limits: self.limits,
         };
         let channel = opened.channel;
         let handle = location
@@ -225,12 +225,25 @@ impl RequestPipeline for BackendRuntime {
             let request_id = request.request_id.as_str().to_owned();
             let operation = RequestOperation::from_request(&request);
             let started = Instant::now();
-            let result = self.execute_request(request).await;
+            let result = self
+                .execute_request(request)
+                .await
+                .map(|result| match result {
+                    ExecutionResult::Selected(selected) => PipelineOutcome::SelectedHost(selected),
+                    ExecutionResult::Cancelled => PipelineOutcome::Cancelled,
+                    ExecutionResult::Failed(ExecutionErrorCode::InvalidTask) => {
+                        PipelineOutcome::Failed(RequestError::InvalidOptions)
+                    }
+                    ExecutionResult::Failed(
+                        ExecutionErrorCode::ManagerFailed | ExecutionErrorCode::Internal,
+                    ) => PipelineOutcome::Failed(RequestError::InvalidSelection),
+                });
             let elapsed_ms = started.elapsed().as_millis();
             let result_kind = match &result {
-                Ok(ExecutionResult::Selected(_)) => "selected",
-                Ok(ExecutionResult::Cancelled) => "cancelled",
-                Ok(ExecutionResult::Failed(_)) => "failed",
+                Ok(PipelineOutcome::SelectedHost(_)) => "selected_host",
+                Ok(PipelineOutcome::SelectedGranted(_)) => "selected_granted",
+                Ok(PipelineOutcome::Cancelled) => "cancelled",
+                Ok(PipelineOutcome::Failed(_)) => "failed",
                 Err(_) => "error",
             };
             debug!(

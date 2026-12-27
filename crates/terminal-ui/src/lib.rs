@@ -1,7 +1,13 @@
 //! Request presentation and configured manager dispatch for the terminal helper.
 
+mod chooser;
 mod prompt;
 mod run;
+
+pub use chooser::{
+    ChooserApi, ChooserDriver, ChooserError, ChooserInteraction, ChooserOutcome, ManagedAppSession,
+};
+pub use prompt::TerminalChooserInteraction;
 
 use std::process::exit;
 

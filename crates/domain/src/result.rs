@@ -2,11 +2,47 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     io::ErrorKind,
+    path::Component,
 };
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ChoiceSelection, FileFilter, LocalPath, PortalRequest, RequestError, RequestMode};
+use crate::{
+    ChoiceSelection, FileFilter, LocalPath, PortalRequest, RequestError, RequestId, RequestMode,
+};
+
+const DEFAULT_MAX_URI_COUNT: usize = 4096;
+const DEFAULT_MAX_PATH_BYTES: usize = 1_048_576;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectionLimits {
+    max_uri_count: usize,
+    max_path_bytes: usize,
+}
+
+impl SelectionLimits {
+    pub const fn new(max_uri_count: usize, max_path_bytes: usize) -> Self {
+        Self {
+            max_uri_count,
+            max_path_bytes,
+        }
+    }
+
+    pub const fn max_uri_count(self) -> usize {
+        self.max_uri_count
+    }
+
+    pub const fn max_path_bytes(self) -> usize {
+        self.max_path_bytes
+    }
+}
+
+impl Default for SelectionLimits {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_URI_COUNT, DEFAULT_MAX_PATH_BYTES)
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -15,6 +51,57 @@ pub struct SelectedFiles {
     pub selected_filter: Option<String>,
     pub choices: Vec<ChoiceSelection>,
     pub writable: Option<bool>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantValidatedSelection {
+    request_id: RequestId,
+    selection: SelectedFiles,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GrantVerificationError {
+    Denied,
+    Unavailable,
+    InvalidSelection,
+}
+
+pub trait GrantVerifier: Send + Sync {
+    fn verify_and_map(
+        &self,
+        request: &PortalRequest,
+        candidates: &[LocalPath],
+    ) -> Result<Vec<LocalPath>, GrantVerificationError>;
+}
+
+impl GrantValidatedSelection {
+    pub fn verify(
+        request: &PortalRequest,
+        mut selection: SelectedFiles,
+        verifier: &dyn GrantVerifier,
+        limits: SelectionLimits,
+    ) -> Result<Self, GrantVerificationError> {
+        selection.paths = verifier.verify_and_map(request, &selection.paths)?;
+        let selection = ResultValidator::validate_caller_paths(request, selection, limits)
+            .map_err(|_| GrantVerificationError::InvalidSelection)?;
+        Ok(Self {
+            request_id: request.request_id.clone(),
+            selection,
+        })
+    }
+
+    pub fn request_id(&self) -> &RequestId {
+        &self.request_id
+    }
+
+    pub fn selection(&self) -> &SelectedFiles {
+        &self.selection
+    }
+
+    pub fn into_selection(self) -> SelectedFiles {
+        self.selection
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -64,9 +151,39 @@ impl ResultValidator {
         request: &PortalRequest,
         selected: SelectedFiles,
     ) -> Result<PortalResults, RequestError> {
-        let paths = Self::unique_paths(selected.paths)?;
-        Self::validate_count(request, paths.len())?;
-        Self::validate_paths(request, &paths)?;
+        Self::validate_host(request, selected, SelectionLimits::default())
+    }
+
+    pub fn validate_host(
+        request: &PortalRequest,
+        selected: SelectedFiles,
+        limits: SelectionLimits,
+    ) -> Result<PortalResults, RequestError> {
+        let selection = Self::validate_structure(request, selected, limits)?;
+        Self::validate_host_paths(request, &selection.paths)?;
+        Self::encode_results(request, selection)
+    }
+
+    pub fn validate_granted(
+        request: &PortalRequest,
+        selected: GrantValidatedSelection,
+        limits: SelectionLimits,
+    ) -> Result<PortalResults, RequestError> {
+        if selected.request_id != request.request_id {
+            return Err(RequestError::InvalidSelection);
+        }
+        let selection = Self::validate_caller_paths(request, selected.selection, limits)?;
+        Self::encode_results(request, selection)
+    }
+
+    pub fn validate_structure(
+        request: &PortalRequest,
+        selected: SelectedFiles,
+        limits: SelectionLimits,
+    ) -> Result<SelectedFiles, RequestError> {
+        let paths = Self::unique_paths(selected.paths, limits)?;
+        Self::validate_count(request, paths.len(), limits)?;
+        Self::validate_path_shapes(request, &paths)?;
         let expected_writable = match request.mode {
             RequestMode::OpenFile => Some(request.options.writable),
             RequestMode::SaveFile => None,
@@ -74,9 +191,46 @@ impl ResultValidator {
         if selected.writable != expected_writable {
             return Err(RequestError::InvalidSelection);
         }
+        Self::validate_filter(request, selected.selected_filter.as_deref())?;
+        Self::validate_choices(request, selected.choices.clone())?;
+        Ok(SelectedFiles { paths, ..selected })
+    }
+
+    pub fn validate_caller_paths(
+        request: &PortalRequest,
+        selected: SelectedFiles,
+        limits: SelectionLimits,
+    ) -> Result<SelectedFiles, RequestError> {
+        let selected = Self::validate_structure(request, selected, limits)?;
+        for path in &selected.paths {
+            if request.mode == RequestMode::SaveFile {
+                Self::validate_save_shape(path)?;
+            }
+        }
+        Ok(selected)
+    }
+
+    pub fn validate_host_paths(
+        request: &PortalRequest,
+        paths: &[LocalPath],
+    ) -> Result<(), RequestError> {
+        for path in paths {
+            match request.mode {
+                RequestMode::OpenFile => Self::validate_open_path(request, path)?,
+                RequestMode::SaveFile => Self::validate_save_path(path)?,
+            }
+        }
+        Ok(())
+    }
+
+    pub fn encode_results(
+        request: &PortalRequest,
+        selected: SelectedFiles,
+    ) -> Result<PortalResults, RequestError> {
         let current_filter = Self::validate_filter(request, selected.selected_filter.as_deref())?;
         let choices = Self::validate_choices(request, selected.choices)?;
-        let uris = paths
+        let uris = selected
+            .paths
             .iter()
             .map(|path| path.file_uri().ok_or(RequestError::UnrepresentableUri))
             .collect::<Result<Vec<_>, _>>()?;
@@ -88,11 +242,14 @@ impl ResultValidator {
         })
     }
 
-    fn unique_paths(paths: Vec<LocalPath>) -> Result<Vec<LocalPath>, RequestError> {
+    fn unique_paths(
+        paths: Vec<LocalPath>,
+        limits: SelectionLimits,
+    ) -> Result<Vec<LocalPath>, RequestError> {
         let mut seen = HashSet::new();
         let mut unique = Vec::with_capacity(paths.len());
         for path in paths {
-            if path.contains_nul() || path.as_bytes().len() > 1_048_576 {
+            if path.contains_nul() || path.as_bytes().len() > limits.max_path_bytes() {
                 return Err(RequestError::InvalidSelection);
             }
             if seen.insert(path.as_bytes().to_vec()) {
@@ -102,7 +259,11 @@ impl ResultValidator {
         Ok(unique)
     }
 
-    fn validate_count(request: &PortalRequest, count: usize) -> Result<(), RequestError> {
+    fn validate_count(
+        request: &PortalRequest,
+        count: usize,
+        limits: SelectionLimits,
+    ) -> Result<(), RequestError> {
         if count == 0 {
             return Err(RequestError::InvalidSelection);
         }
@@ -112,21 +273,41 @@ impl ResultValidator {
         if request.mode == RequestMode::OpenFile && !request.options.multiple && count != 1 {
             return Err(RequestError::InvalidSelection);
         }
-        if request.mode == RequestMode::OpenFile && request.options.multiple && count > 4096 {
+        if count > limits.max_uri_count() {
             return Err(RequestError::InvalidSelection);
         }
         Ok(())
     }
 
-    fn validate_paths(request: &PortalRequest, paths: &[LocalPath]) -> Result<(), RequestError> {
+    fn validate_path_shapes(
+        request: &PortalRequest,
+        paths: &[LocalPath],
+    ) -> Result<(), RequestError> {
         for path in paths {
             if !path.as_path().is_absolute() {
                 return Err(RequestError::InvalidSelection);
             }
-            match request.mode {
-                RequestMode::OpenFile => Self::validate_open_path(request, path)?,
-                RequestMode::SaveFile => Self::validate_save_path(path)?,
+            if request.mode == RequestMode::SaveFile {
+                Self::validate_save_shape(path)?;
             }
+        }
+        Ok(())
+    }
+
+    fn validate_save_shape(path: &LocalPath) -> Result<(), RequestError> {
+        let name = path
+            .as_path()
+            .file_name()
+            .ok_or(RequestError::InvalidSelection)?;
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || path
+                .as_path()
+                .components()
+                .any(|component| component == Component::ParentDir)
+        {
+            return Err(RequestError::InvalidSelection);
         }
         Ok(())
     }
@@ -231,9 +412,34 @@ mod tests {
 
     use super::{PortalResults, RequestOutcome, ResultValidator, SelectedFiles};
     use crate::{
-        Choice, ChoiceOption, ChoiceSelection, FileFilter, FilterKind, FilterRule, LocalPath,
-        PortalRequest, PortalResponseCode, RequestError, RequestId, RequestMode, RequestOptions,
+        Choice, ChoiceOption, ChoiceSelection, FileFilter, FilterKind, FilterRule,
+        GrantValidatedSelection, GrantVerificationError, GrantVerifier, LocalPath, PortalRequest,
+        PortalResponseCode, RequestError, RequestId, RequestMode, RequestOptions, SelectionLimits,
     };
+
+    struct IdentityVerifier;
+
+    impl GrantVerifier for IdentityVerifier {
+        fn verify_and_map(
+            &self,
+            _request: &PortalRequest,
+            candidates: &[LocalPath],
+        ) -> Result<Vec<LocalPath>, GrantVerificationError> {
+            Ok(candidates.to_vec())
+        }
+    }
+
+    struct DenyingVerifier;
+
+    impl GrantVerifier for DenyingVerifier {
+        fn verify_and_map(
+            &self,
+            _request: &PortalRequest,
+            _candidates: &[LocalPath],
+        ) -> Result<Vec<LocalPath>, GrantVerificationError> {
+            Err(GrantVerificationError::Denied)
+        }
+    }
 
     fn request(mode: RequestMode) -> PortalRequest {
         PortalRequest {
@@ -454,6 +660,95 @@ mod tests {
             }
         }
         fs::remove_dir_all(directory).expect("test directory should be removed");
+    }
+
+    #[test]
+    fn grant_validated_paths_skip_host_metadata_and_still_bind_request_id() {
+        let original = request(RequestMode::OpenFile);
+        let visible_path = LocalPath::from_bytes(b"/app-sandbox/not-visible-to-host\xff".to_vec());
+        let grant = GrantValidatedSelection::verify(
+            &original,
+            selected(vec![visible_path.clone()]),
+            &IdentityVerifier,
+            SelectionLimits::default(),
+        )
+        .expect("grant verifier should create an app-side validated selection");
+        let result =
+            ResultValidator::validate_granted(&original, grant.clone(), SelectionLimits::default())
+                .expect("a granted app-visible path does not need host metadata");
+        assert_eq!(result.uris.len(), 1);
+        assert!(result.uris[0].contains("%FF"));
+
+        let mut other_request = original;
+        other_request.request_id = RequestId::from_bytes([7; 16]);
+        assert_eq!(
+            ResultValidator::validate_granted(&other_request, grant, SelectionLimits::default(),),
+            Err(RequestError::InvalidSelection)
+        );
+    }
+
+    #[test]
+    fn granted_save_paths_reject_traversal_before_uri_encoding() {
+        let mut save_request = request(RequestMode::SaveFile);
+        save_request.options.multiple = false;
+        save_request.options.filters.clear();
+        save_request.options.current_filter = None;
+        save_request.options.choices.clear();
+        let mut proposed = selected(vec![LocalPath::new("/sandbox/../outside.txt")]);
+        proposed.selected_filter = None;
+        proposed.choices.clear();
+        proposed.writable = None;
+        assert_eq!(
+            GrantValidatedSelection::verify(
+                &save_request,
+                proposed,
+                &IdentityVerifier,
+                SelectionLimits::default(),
+            ),
+            Err(GrantVerificationError::InvalidSelection)
+        );
+    }
+
+    #[test]
+    fn caller_selection_uses_configured_path_count_and_byte_limits() {
+        let mut open_request = request(RequestMode::OpenFile);
+        open_request.options.multiple = true;
+        let multiple = selected(vec![
+            LocalPath::new("/sandbox/one"),
+            LocalPath::new("/sandbox/two"),
+        ]);
+        assert_eq!(
+            ResultValidator::validate_structure(
+                &open_request,
+                multiple,
+                SelectionLimits::new(1, 4096),
+            ),
+            Err(RequestError::InvalidSelection)
+        );
+
+        let too_long = selected(vec![LocalPath::new("/sandbox/one")]);
+        assert_eq!(
+            ResultValidator::validate_structure(
+                &open_request,
+                too_long,
+                SelectionLimits::new(4, 4),
+            ),
+            Err(RequestError::InvalidSelection)
+        );
+    }
+
+    #[test]
+    fn denied_or_missing_grants_cannot_produce_a_grant_validated_selection() {
+        let request = request(RequestMode::OpenFile);
+        assert_eq!(
+            GrantValidatedSelection::verify(
+                &request,
+                selected(vec![LocalPath::new("/sandbox/file")]),
+                &DenyingVerifier,
+                SelectionLimits::default(),
+            ),
+            Err(GrantVerificationError::Denied)
+        );
     }
 
     #[test]

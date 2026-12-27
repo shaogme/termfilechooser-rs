@@ -1,3 +1,13 @@
+mod app_instance;
+
+pub use app_instance::{
+    AppInstanceAuthenticator, AppInstanceChannel, AppInstanceChannelFuture, AppInstanceEndpoint,
+    AppInstanceFailure, AppInstanceFuture, AppInstanceHandler, AppInstanceIdentity,
+    AppInstanceOutcome, AppInstanceRequest, AppInstanceResponse, AppInstanceServer,
+    AppInstanceServerSettings, AppRegistrationCapabilities, ExactAppInstanceAuthenticator,
+    UnixAppInstanceChannel,
+};
+
 use std::{
     env,
     error::Error as StdError,
@@ -19,8 +29,8 @@ use std::{
 use ciborium::{de::from_reader, ser::into_writer};
 use getrandom::fill;
 use libc::{SO_PEERCRED, SOL_SOCKET, geteuid, getsockopt, socklen_t, ucred as UserCredentials};
-use serde::{Deserialize, Serialize};
-use termfilechooser_domain::{LocalPath, PortalRequest, RequestId, SelectedFiles};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use termfilechooser_domain::{LocalPath, PortalRequest, RequestId, SelectedFiles, SelectionLimits};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
@@ -45,6 +55,8 @@ pub enum SessionChannelError {
     PeerCredentialsUnavailable,
     PeerUserMismatch,
     AuthenticationFailed,
+    AppInstanceOffline,
+    DuplicateInstance,
     UnexpectedMessage,
     IdentifierMismatch,
     FrameTooLarge,
@@ -63,6 +75,8 @@ impl SessionChannelError {
             Self::PeerCredentialsUnavailable => "peer_credentials_unavailable",
             Self::PeerUserMismatch => "peer_user_mismatch",
             Self::AuthenticationFailed => "authentication_failed",
+            Self::AppInstanceOffline => "app_instance_offline",
+            Self::DuplicateInstance => "duplicate_instance",
             Self::UnexpectedMessage => "unexpected_message",
             Self::IdentifierMismatch => "identifier_mismatch",
             Self::FrameTooLarge => "frame_too_large",
@@ -83,6 +97,8 @@ impl Display for SessionChannelError {
             Self::PeerCredentialsUnavailable => "Unix peer credentials are unavailable",
             Self::PeerUserMismatch => "Unix peer belongs to a different user",
             Self::AuthenticationFailed => "session one-time credential was rejected",
+            Self::AppInstanceOffline => "managed app instance is offline",
+            Self::DuplicateInstance => "managed app instance registration is ambiguous",
             Self::UnexpectedMessage => "session message arrived in an invalid order",
             Self::IdentifierMismatch => "session or request identifier does not match",
             Self::FrameTooLarge => "session frame exceeds the configured limit",
@@ -140,12 +156,7 @@ pub struct ChooserSettings {
     pub interaction_timeout_ms: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TaskLimits {
-    pub max_uri_count: usize,
-    pub max_path_bytes: usize,
-}
+pub type TaskLimits = SelectionLimits;
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -213,7 +224,7 @@ enum SessionMessage {
     ExecutionResult(ExecutionResultMessage),
 }
 
-struct FrameCodec {
+pub(crate) struct FrameCodec {
     max_frame_bytes: usize,
 }
 
@@ -613,10 +624,13 @@ impl SessionClient {
 }
 
 impl FrameCodec {
-    async fn read_message(
+    pub(crate) async fn read_message<T>(
         &self,
         stream: &mut UnixStream,
-    ) -> Result<Option<SessionMessage>, SessionChannelError> {
+    ) -> Result<Option<T>, SessionChannelError>
+    where
+        T: DeserializeOwned,
+    {
         let mut first = [0_u8; 1];
         let read = stream
             .read(&mut first)
@@ -649,11 +663,14 @@ impl FrameCodec {
         Ok(Some(message))
     }
 
-    async fn write_message(
+    pub(crate) async fn write_message<T>(
         &self,
         stream: &mut UnixStream,
-        message: &SessionMessage,
-    ) -> Result<(), SessionChannelError> {
+        message: &T,
+    ) -> Result<(), SessionChannelError>
+    where
+        T: Serialize,
+    {
         let mut payload = Vec::new();
         into_writer(message, &mut payload).map_err(|_| SessionChannelError::UnexpectedMessage)?;
         if payload.is_empty()
@@ -683,7 +700,7 @@ fn validate_runtime_directory(path: &Path) -> Result<(), SessionChannelError> {
     Ok(())
 }
 
-fn create_private_directory(path: &Path) -> Result<(), SessionChannelError> {
+pub(crate) fn create_private_directory(path: &Path) -> Result<(), SessionChannelError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
             if !metadata.file_type().is_dir()
@@ -758,7 +775,7 @@ fn read_bootstrap(path: &Path) -> Result<BootstrapDocument, SessionChannelError>
     Ok(document)
 }
 
-fn credentials_equal(received: &[u8], expected: &[u8]) -> bool {
+pub(crate) fn credentials_equal(received: &[u8], expected: &[u8]) -> bool {
     if received.len() != expected.len() {
         return false;
     }
@@ -775,7 +792,7 @@ fn valid_log_level(value: &str) -> bool {
     matches!(value, "error" | "warn" | "info" | "debug" | "trace")
 }
 
-fn validate_peer(fd: RawFd) -> Result<(), SessionChannelError> {
+pub(crate) fn validate_peer(fd: RawFd) -> Result<(), SessionChannelError> {
     let mut credentials = MaybeUninit::<UserCredentials>::uninit();
     let mut length = size_of::<UserCredentials>() as socklen_t;
     let result = unsafe {
@@ -905,10 +922,7 @@ mod tests {
                 default_directory: LocalPath::new("/tmp"),
                 interaction_timeout_ms: 0,
             },
-            limits: TaskLimits {
-                max_uri_count: 256,
-                max_path_bytes: 4096,
-            },
+            limits: TaskLimits::new(256, 4096),
         }
     }
 
