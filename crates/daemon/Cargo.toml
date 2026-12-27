@@ -5,12 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+termfilechooser-logging.workspace = true
 termfilechooser-backend.workspace = true
 termfilechooser-config.workspace = true
 termfilechooser-domain.workspace = true
 termfilechooser-execution-location.workspace = true
 termfilechooser-routing-protocol.workspace = true
 termfilechooser-session-channel.workspace = true
+tracing.workspace = true
 tokio.workspace = true
 zbus.workspace = true
 

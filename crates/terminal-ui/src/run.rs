@@ -11,14 +11,16 @@ use termfilechooser_domain::{
     ChoiceSelection, LocalPath, PortalRequest, RequestMode, RequestValidator, ResultValidator,
     SelectedFiles,
 };
+use termfilechooser_logging::LoggingHandle;
 use termfilechooser_manager::{
-    ManagerDispatcher, ManagerError, ManagerOperation, ManagerOutcome, ManagerRequest,
+    ManagerDispatcher, ManagerOperation, ManagerOutcome, ManagerRequest,
 };
 use termfilechooser_routing_protocol::RequestOperation;
 use termfilechooser_session_channel::{
     ExecuteTask, ExecutionErrorCode, ExecutionResult, ExecutorCandidate, SessionClient,
 };
 use tokio::runtime::Builder;
+use tracing::{Instrument, debug, error, info_span, trace, warn};
 
 use crate::prompt::{Prompt, PromptError};
 
@@ -45,13 +47,25 @@ pub(super) enum ManagerCandidateSelection {
 pub(super) struct UiRunner;
 
 impl UiRunner {
-    pub(super) fn run() -> Result<(), String> {
-        let arguments = Self::parse_arguments(env::args_os().skip(1))?;
+    pub(super) fn run(logger: LoggingHandle) -> Result<(), String> {
+        let arguments = Self::parse_arguments(env::args_os().skip(1)).map_err(|_| {
+            error!(
+                error_code = "invalid_arguments",
+                "terminal helper arguments are invalid"
+            );
+            "invalid_arguments".to_owned()
+        })?;
         let runtime = Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(|error| error.to_string())?;
-        runtime.block_on(Self::run_session(arguments))
+            .map_err(|_| {
+                error!(
+                    error_code = "runtime_initialization_failed",
+                    "terminal helper runtime could not start"
+                );
+                "runtime_initialization_failed".to_owned()
+            })?;
+        runtime.block_on(Self::run_session(arguments, logger))
     }
 
     fn parse_arguments(
@@ -77,22 +91,66 @@ impl UiRunner {
         })
     }
 
-    async fn run_session(arguments: UiArguments) -> Result<(), String> {
+    async fn run_session(arguments: UiArguments, logger: LoggingHandle) -> Result<(), String> {
         let mut channel = SessionClient::connect(&arguments.bootstrap_path)
             .await
-            .map_err(|error| error.to_string())?;
-        let task = channel
-            .receive_task()
-            .await
-            .map_err(|error| error.to_string())?;
-        let result = match RequestValidator::validate(&task.request) {
-            Ok(()) => Self::execute_task(task),
-            Err(_) => ExecutionResult::Failed(ExecutionErrorCode::InvalidTask),
-        };
-        channel
-            .send_result(result)
-            .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| {
+                error!(
+                    error_code = error.code(),
+                    "terminal helper session attach failed"
+                );
+                "session_attach_failed".to_owned()
+            })?;
+        logger.set_level(channel.log_level()).map_err(|_| {
+            error!(
+                error_code = "invalid_log_level",
+                "terminal helper log level was rejected"
+            );
+            "invalid_log_level".to_owned()
+        })?;
+        debug!(request_id = %channel.request_id().as_str(), "terminal helper attached");
+        let task = channel.receive_task().await.map_err(|error| {
+            error!(
+                error_code = error.code(),
+                "terminal helper could not receive the request"
+            );
+            "request_receive_failed".to_owned()
+        })?;
+        let operation = RequestOperation::from_request(&task.request);
+        let span = info_span!(
+            "portal_request",
+            request_id = %task.request.request_id.as_str(),
+            operation = operation.as_str()
+        );
+        async {
+            let result = match RequestValidator::validate(&task.request) {
+                Ok(()) => Self::execute_task(task),
+                Err(_) => {
+                    warn!(
+                        error_code = "request_validation_failed",
+                        "helper request rejected"
+                    );
+                    ExecutionResult::Failed(ExecutionErrorCode::InvalidTask)
+                }
+            };
+            let result_kind = match &result {
+                ExecutionResult::Selected(_) => "selected",
+                ExecutionResult::Cancelled => "cancelled",
+                ExecutionResult::Failed(_) => "failed",
+            };
+            debug!(result = result_kind, "terminal helper request completed");
+            channel.send_result(result).await.map_err(|error| {
+                error!(
+                    error_code = error.code(),
+                    "terminal helper could not send the result"
+                );
+                "result_send_failed".to_owned()
+            })?;
+            trace!("terminal helper result sent");
+            Ok(())
+        }
+        .instrument(span)
+        .await
     }
 
     fn execute_task(task: ExecuteTask) -> ExecutionResult {
@@ -121,25 +179,39 @@ impl UiRunner {
             ManagerCandidateSelection::Selected(index) => index,
         };
         let candidate = &task.candidates[selected_index];
+        debug!(executor_id = %candidate.id, "manager selected");
         let manager = match ManagerDispatcher::new(
             candidate,
             task.limits.max_uri_count,
             task.limits.max_path_bytes,
         ) {
             Ok(manager) => manager,
-            Err(error) => return Self::manager_failure(candidate, error),
+            Err(error) => {
+                error!(
+                    executor_id = %candidate.id,
+                    error_code = error.code(),
+                    "manager configuration was rejected"
+                );
+                return ExecutionResult::Failed(ExecutionErrorCode::ManagerFailed);
+            }
         };
         let outcome = match manager.run(&manager_request) {
             Ok(outcome) => outcome,
-            Err(error) => return Self::manager_failure(candidate, error),
+            Err(_) => return ExecutionResult::Failed(ExecutionErrorCode::ManagerFailed),
         };
         if outcome == ManagerOutcome::Cancelled {
             return ExecutionResult::Cancelled;
         }
         let selections = match Self::prompt_selections(&task.request) {
             Ok(selections) => selections,
-            Err(PromptError::InputClosed) => return ExecutionResult::Cancelled,
-            Err(_) => return ExecutionResult::Failed(ExecutionErrorCode::InvalidTask),
+            Err(PromptError::InputClosed) => {
+                debug!("terminal prompt cancelled");
+                return ExecutionResult::Cancelled;
+            }
+            Err(_) => {
+                warn!(error_code = "prompt_failed", "terminal prompt failed");
+                return ExecutionResult::Failed(ExecutionErrorCode::InvalidTask);
+            }
         };
         let paths = match Self::selected_paths(&task.request, outcome) {
             Ok(Some(paths)) => paths,
@@ -179,8 +251,17 @@ impl UiRunner {
                 .collect::<Vec<_>>();
             match Prompt::choose_manager(&labels) {
                 Ok(selection) => selection,
-                Err(PromptError::InputClosed) => return ManagerCandidateSelection::Cancelled,
-                Err(_) => return ManagerCandidateSelection::Invalid,
+                Err(PromptError::InputClosed) => {
+                    debug!("manager selection cancelled");
+                    return ManagerCandidateSelection::Cancelled;
+                }
+                Err(_) => {
+                    warn!(
+                        error_code = "manager_selection_invalid",
+                        "manager selection failed"
+                    );
+                    return ManagerCandidateSelection::Invalid;
+                }
             }
         } else {
             None
@@ -235,8 +316,17 @@ impl UiRunner {
         });
         let name = match Prompt::save_name(default_name) {
             Ok(name) => name,
-            Err(PromptError::InputClosed) => return Ok(None),
-            Err(_) => return Err(ExecutionErrorCode::InvalidTask),
+            Err(PromptError::InputClosed) => {
+                debug!("save name prompt cancelled");
+                return Ok(None);
+            }
+            Err(_) => {
+                warn!(
+                    error_code = "save_name_prompt_failed",
+                    "save name prompt failed"
+                );
+                return Err(ExecutionErrorCode::InvalidTask);
+            }
         };
         let target = Self::save_target(&directory, &name)?;
         match fs::symlink_metadata(&target) {
@@ -247,8 +337,17 @@ impl UiRunner {
                 let display = target.to_string_lossy();
                 match Prompt::confirm_overwrite(&display) {
                     Ok(true) => {}
-                    Ok(false) | Err(PromptError::InputClosed) => return Ok(None),
-                    Err(_) => return Err(ExecutionErrorCode::InvalidTask),
+                    Ok(false) | Err(PromptError::InputClosed) => {
+                        debug!("overwrite confirmation cancelled");
+                        return Ok(None);
+                    }
+                    Err(_) => {
+                        warn!(
+                            error_code = "overwrite_prompt_failed",
+                            "overwrite confirmation failed"
+                        );
+                        return Err(ExecutionErrorCode::InvalidTask);
+                    }
                 }
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -271,11 +370,6 @@ impl UiRunner {
             return Err(ExecutionErrorCode::InvalidTask);
         }
         Ok(directory.join(OsString::from(name)))
-    }
-
-    fn manager_failure(candidate: &ExecutorCandidate, error: ManagerError) -> ExecutionResult {
-        eprintln!("termfilechooser-ui: executor '{}': {error}", candidate.id);
-        ExecutionResult::Failed(ExecutionErrorCode::ManagerFailed)
     }
 
     fn safe_display(text: &str) -> String {

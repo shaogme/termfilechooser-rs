@@ -10,6 +10,7 @@ use std::{
 
 use termfilechooser_domain::LocalPath;
 use termfilechooser_session_channel::ExecutorCandidate;
+use tracing::{debug, error, warn};
 
 const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
 
@@ -69,6 +70,18 @@ pub enum ManagerError {
     Io(ErrorKind),
 }
 
+impl ManagerError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidCommand => "invalid_command",
+            Self::CommandSpawnFailed { .. } => "command_spawn_failed",
+            Self::CommandFailed { .. } => "command_failed",
+            Self::InvalidOutput => "invalid_output",
+            Self::Io(_) => "io",
+        }
+    }
+}
+
 pub struct ManagerDispatcher {
     id: String,
     command: Vec<String>,
@@ -83,6 +96,11 @@ impl ManagerDispatcher {
         max_path_bytes: usize,
     ) -> Result<Self, ManagerError> {
         if manager.command.is_empty() || manager.command[0].is_empty() {
+            error!(
+                manager_id = %manager.id,
+                error_code = "invalid_command",
+                "manager configuration is invalid"
+            );
             return Err(ManagerError::InvalidCommand);
         }
         Ok(Self {
@@ -98,6 +116,31 @@ impl ManagerDispatcher {
     }
 
     pub fn run(&self, request: &ManagerRequest) -> Result<ManagerOutcome, ManagerError> {
+        debug!(
+            manager_id = %self.id,
+            operation = request.operation.as_str(),
+            "manager process starting"
+        );
+        let outcome = self.run_process(request);
+        match &outcome {
+            Ok(ManagerOutcome::Selected(paths)) => debug!(
+                manager_id = %self.id,
+                selected_count = paths.len(),
+                "manager process returned a selection"
+            ),
+            Ok(ManagerOutcome::Cancelled) => {
+                debug!(manager_id = %self.id, "manager process cancelled")
+            }
+            Err(error) => warn!(
+                manager_id = %self.id,
+                error_code = error.code(),
+                "manager result was rejected"
+            ),
+        }
+        outcome
+    }
+
+    fn run_process(&self, request: &ManagerRequest) -> Result<ManagerOutcome, ManagerError> {
         match fs::remove_file(&request.result_path) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => {}

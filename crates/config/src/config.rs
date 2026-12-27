@@ -127,6 +127,10 @@ impl Config {
         self.schema_version
     }
 
+    pub fn log_level(&self) -> &str {
+        &self.general.log_level
+    }
+
     pub fn max_parallel_requests(&self) -> usize {
         self.general.max_parallel_requests
     }
@@ -642,6 +646,7 @@ mod tests {
             .expect("example should be written");
         let config = Config::load_from(&path).expect("example should validate");
         fs::remove_file(path).expect("example copy should be removed");
+        assert_eq!(config.log_level(), "info");
         let table = config.routes();
         let query = RouteQuery {
             request_id: RequestId::from_bytes([1; 16]),
@@ -655,6 +660,28 @@ mod tests {
         };
         assert_eq!(candidates[0].as_str(), "primary");
         assert_eq!(candidates[1].as_str(), "secondary");
+    }
+
+    #[test]
+    fn log_level_defaults_to_info_and_accepts_all_configured_values() {
+        assert_eq!(Config::default().log_level(), "info");
+        for level in ["error", "warn", "info", "debug", "trace"] {
+            let source = include_str!("../../../data/config.toml.example")
+                .replace("log_level = \"info\"", &format!("log_level = \"{level}\""));
+            let config: Config = from_str(&source).expect("log level should parse");
+            config
+                .validate(Path::new("config.toml"))
+                .expect("log level should validate");
+            assert_eq!(config.log_level(), level);
+        }
+        let invalid_source = include_str!("../../../data/config.toml.example")
+            .replace("log_level = \"info\"", "log_level = \"verbose\"");
+        let invalid_config: Config =
+            from_str(&invalid_source).expect("invalid level should remain syntactically valid");
+        let error = invalid_config
+            .validate(Path::new("config.toml"))
+            .expect_err("invalid level should remain a configuration error");
+        assert!(error.to_string().contains("general.log_level is invalid"));
     }
 
     #[test]

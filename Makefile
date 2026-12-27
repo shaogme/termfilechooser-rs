@@ -27,6 +27,7 @@ install: all
 	$(INSTALL) -Dm644 LICENSE "$(DOC_DIR)/LICENSE"
 	$(INSTALL) -Dm644 docs/config.md "$(DOC_DIR)/config.md"
 	$(INSTALL) -Dm644 docs/design.md "$(DOC_DIR)/design.md"
+	$(INSTALL) -Dm644 docs/logging.md "$(DOC_DIR)/logging.md"
 	$(INSTALL) -Dm644 docs/support.md "$(DOC_DIR)/support.md"
 	$(INSTALL) -Dm644 docs/tests.md "$(DOC_DIR)/tests.md"
 	mkdir -p "$(DBUS_SERVICE_DIR)"

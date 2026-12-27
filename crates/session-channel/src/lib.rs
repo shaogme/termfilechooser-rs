@@ -26,6 +26,7 @@ use tokio::{
     net::{UnixListener, UnixStream},
     time::timeout,
 };
+use tracing::{debug, error, trace, warn};
 
 const PRIVATE_ROOT_NAME: &str = "termfilechooser-rs";
 const SOCKET_NAME: &str = "channel.sock";
@@ -49,6 +50,26 @@ pub enum SessionChannelError {
     FrameTooLarge,
     ProtocolIo(ErrorKind),
     Timeout,
+}
+
+impl SessionChannelError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::RuntimeUnavailable => "runtime_unavailable",
+            Self::UnsafeRuntimeDirectory => "unsafe_runtime_directory",
+            Self::SessionAlreadyExists => "session_already_exists",
+            Self::EntropyUnavailable => "entropy_unavailable",
+            Self::BootstrapInvalid => "bootstrap_invalid",
+            Self::PeerCredentialsUnavailable => "peer_credentials_unavailable",
+            Self::PeerUserMismatch => "peer_user_mismatch",
+            Self::AuthenticationFailed => "authentication_failed",
+            Self::UnexpectedMessage => "unexpected_message",
+            Self::IdentifierMismatch => "identifier_mismatch",
+            Self::FrameTooLarge => "frame_too_large",
+            Self::ProtocolIo(_) => "protocol_io",
+            Self::Timeout => "timeout",
+        }
+    }
 }
 
 impl Display for SessionChannelError {
@@ -150,6 +171,7 @@ struct BootstrapDocument {
     request_id: RequestId,
     endpoint: Vec<u8>,
     credential: Vec<u8>,
+    log_level: String,
     ipc_timeout_ms: u64,
     max_frame_bytes: usize,
 }
@@ -226,6 +248,7 @@ pub struct SessionClient {
     stream: UnixStream,
     session_id: SessionId,
     request_id: RequestId,
+    log_level: String,
     ipc_timeout: Duration,
     max_frame_bytes: usize,
     phase: ClientPhase,
@@ -246,41 +269,48 @@ pub trait SessionChannelFactory: Send + Sync {
     fn open(&self, request_id: RequestId) -> Result<OpenedSession, SessionChannelError>;
 }
 
-pub struct UnixSessionChannelFactory {
-    runtime_directory: PathBuf,
+pub struct SessionChannelSettings {
     request_start_timeout: Duration,
     ipc_timeout: Duration,
     max_frame_bytes: usize,
+    log_level: String,
+}
+
+pub struct UnixSessionChannelFactory {
+    runtime_directory: PathBuf,
+    settings: SessionChannelSettings,
+}
+
+impl SessionChannelSettings {
+    pub fn new(
+        request_start_timeout: Duration,
+        ipc_timeout: Duration,
+        max_frame_bytes: usize,
+        log_level: impl Into<String>,
+    ) -> Self {
+        Self {
+            request_start_timeout,
+            ipc_timeout,
+            max_frame_bytes,
+            log_level: log_level.into(),
+        }
+    }
 }
 
 impl UnixSessionChannelFactory {
     pub fn from_runtime_environment(
-        request_start_timeout: Duration,
-        ipc_timeout: Duration,
-        max_frame_bytes: usize,
+        settings: SessionChannelSettings,
     ) -> Result<Self, SessionChannelError> {
         let runtime_directory = env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .ok_or(SessionChannelError::RuntimeUnavailable)?;
-        Ok(Self::new(
-            runtime_directory,
-            request_start_timeout,
-            ipc_timeout,
-            max_frame_bytes,
-        ))
+        Ok(Self::new(runtime_directory, settings))
     }
 
-    pub fn new(
-        runtime_directory: impl Into<PathBuf>,
-        request_start_timeout: Duration,
-        ipc_timeout: Duration,
-        max_frame_bytes: usize,
-    ) -> Self {
+    pub fn new(runtime_directory: impl Into<PathBuf>, settings: SessionChannelSettings) -> Self {
         Self {
             runtime_directory: runtime_directory.into(),
-            request_start_timeout,
-            ipc_timeout,
-            max_frame_bytes,
+            settings,
         }
     }
 }
@@ -288,7 +318,10 @@ impl UnixSessionChannelFactory {
 impl SessionChannelFactory for UnixSessionChannelFactory {
     fn open(&self, request_id: RequestId) -> Result<OpenedSession, SessionChannelError> {
         validate_runtime_directory(&self.runtime_directory)?;
-        if self.max_frame_bytes == 0 || self.max_frame_bytes > u32::MAX as usize {
+        if !valid_log_level(&self.settings.log_level) {
+            return Err(SessionChannelError::BootstrapInvalid);
+        }
+        if self.settings.max_frame_bytes == 0 || self.settings.max_frame_bytes > u32::MAX as usize {
             return Err(SessionChannelError::FrameTooLarge);
         }
         let private_root = self.runtime_directory.join(PRIVATE_ROOT_NAME);
@@ -323,8 +356,9 @@ impl SessionChannelFactory for UnixSessionChannelFactory {
             request_id: request_id.clone(),
             endpoint: socket_path.as_os_str().as_bytes().to_vec(),
             credential: credential.clone(),
-            ipc_timeout_ms: self.ipc_timeout.as_millis().min(u64::MAX as u128) as u64,
-            max_frame_bytes: self.max_frame_bytes,
+            log_level: self.settings.log_level.clone(),
+            ipc_timeout_ms: self.settings.ipc_timeout.as_millis().min(u64::MAX as u128) as u64,
+            max_frame_bytes: self.settings.max_frame_bytes,
         };
         let bootstrap_path = directory.join(BOOTSTRAP_NAME);
         write_bootstrap(&bootstrap_path, &document)?;
@@ -335,9 +369,9 @@ impl SessionChannelFactory for UnixSessionChannelFactory {
                 session_id,
                 request_id,
                 credential,
-                request_start_timeout: self.request_start_timeout,
-                ipc_timeout: self.ipc_timeout,
-                max_frame_bytes: self.max_frame_bytes,
+                request_start_timeout: self.settings.request_start_timeout,
+                ipc_timeout: self.settings.ipc_timeout,
+                max_frame_bytes: self.settings.max_frame_bytes,
             },
             bootstrap: SessionBootstrap {
                 argument: bootstrap_path.into_os_string(),
@@ -357,6 +391,7 @@ impl SessionChannel {
         if task.request.request_id != self.request_id {
             return Err(SessionChannelError::IdentifierMismatch);
         }
+        debug!(request_id = %self.request_id.as_str(), "waiting for helper session attach");
         let (mut stream, _) = timeout(self.request_start_timeout, self.listener.accept())
             .await
             .map_err(|_| SessionChannelError::Timeout)?
@@ -373,8 +408,14 @@ impl SessionChannel {
             SessionMessage::Attach(message) => {
                 self.validate_ids(&message.session_id, &message.request_id)?;
                 if !credentials_equal(&message.credential, &self.credential) {
+                    warn!(
+                        request_id = %self.request_id.as_str(),
+                        error_code = "authentication_failed",
+                        "helper session attach rejected"
+                    );
                     return Err(SessionChannelError::AuthenticationFailed);
                 }
+                trace!(request_id = %self.request_id.as_str(), "helper session attached");
             }
             _ => return Err(SessionChannelError::UnexpectedMessage),
         }
@@ -386,6 +427,11 @@ impl SessionChannel {
         timeout(self.ipc_timeout, codec.write_message(&mut stream, &request))
             .await
             .map_err(|_| SessionChannelError::Timeout)??;
+        trace!(
+            request_id = %self.request_id.as_str(),
+            phase = "task_sent",
+            "session message exchanged"
+        );
         let response = match interaction_timeout {
             Some(result_timeout) => timeout(result_timeout, codec.read_message(&mut stream))
                 .await
@@ -396,6 +442,11 @@ impl SessionChannel {
         match response {
             SessionMessage::ExecutionResult(message) => {
                 self.validate_ids(&message.session_id, &message.request_id)?;
+                debug!(
+                    request_id = %self.request_id.as_str(),
+                    phase = "result_received",
+                    "helper session completed"
+                );
                 Ok(message.result)
             }
             _ => Err(SessionChannelError::UnexpectedMessage),
@@ -416,7 +467,15 @@ impl SessionChannel {
 
 impl Drop for SessionChannel {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.directory);
+        if let Err(error) = fs::remove_dir_all(&self.directory)
+            && error.kind() != ErrorKind::NotFound
+        {
+            error!(
+                request_id = %self.request_id.as_str(),
+                error_kind = ?error.kind(),
+                "session resources could not be removed"
+            );
+        }
     }
 }
 
@@ -441,6 +500,9 @@ impl Drop for SessionDirectoryGuard {
 impl SessionClient {
     pub async fn connect(bootstrap_path: impl AsRef<Path>) -> Result<Self, SessionChannelError> {
         let document = read_bootstrap(bootstrap_path.as_ref())?;
+        if !valid_log_level(&document.log_level) {
+            return Err(SessionChannelError::BootstrapInvalid);
+        }
         let endpoint = PathBuf::from(OsString::from_vec(document.endpoint));
         let stream = UnixStream::connect(endpoint)
             .await
@@ -450,6 +512,7 @@ impl SessionClient {
             stream,
             session_id: document.session_id,
             request_id: document.request_id,
+            log_level: document.log_level,
             ipc_timeout: Duration::from_millis(document.ipc_timeout_ms),
             max_frame_bytes: document.max_frame_bytes,
             phase: ClientPhase::AwaitingTask,
@@ -466,7 +529,16 @@ impl SessionClient {
         )
         .await
         .map_err(|_| SessionChannelError::Timeout)??;
+        trace!(request_id = %client.request_id.as_str(), "helper session attach sent");
         Ok(client)
+    }
+
+    pub fn log_level(&self) -> &str {
+        &self.log_level
+    }
+
+    pub fn request_id(&self) -> &RequestId {
+        &self.request_id
     }
 
     pub async fn receive_task(&mut self) -> Result<ExecuteTask, SessionChannelError> {
@@ -486,6 +558,11 @@ impl SessionClient {
             return Err(SessionChannelError::IdentifierMismatch);
         }
         self.phase = ClientPhase::AwaitingResult;
+        trace!(
+            request_id = %self.request_id.as_str(),
+            phase = "task_received",
+            "session message received"
+        );
         Ok(message.task)
     }
 
@@ -509,6 +586,11 @@ impl SessionClient {
         .await
         .map_err(|_| SessionChannelError::Timeout)??;
         self.phase = ClientPhase::Complete;
+        debug!(
+            request_id = %self.request_id.as_str(),
+            phase = "result_sent",
+            "helper session result sent"
+        );
         Ok(())
     }
 
@@ -689,6 +771,10 @@ fn credentials_equal(received: &[u8], expected: &[u8]) -> bool {
         == 0
 }
 
+fn valid_log_level(value: &str) -> bool {
+    matches!(value, "error" | "warn" | "info" | "debug" | "trace")
+}
+
 fn validate_peer(fd: RawFd) -> Result<(), SessionChannelError> {
     let mut credentials = MaybeUninit::<UserCredentials>::uninit();
     let mut length = size_of::<UserCredentials>() as socklen_t;
@@ -730,11 +816,23 @@ mod tests {
 
     use super::{
         ChooserSettings, ExecuteTask, ExecutionResult, ExecutorCandidate, SessionChannelError,
-        SessionChannelFactory, SessionClient, TaskLimits, UnixSessionChannelFactory,
+        SessionChannelFactory, SessionChannelSettings, SessionClient, TaskLimits,
+        UnixSessionChannelFactory,
     };
 
     #[derive(Deserialize, Serialize)]
     struct BootstrapFixture {
+        session_id: String,
+        request_id: String,
+        endpoint: Vec<u8>,
+        credential: Vec<u8>,
+        log_level: String,
+        ipc_timeout_ms: u64,
+        max_frame_bytes: usize,
+    }
+
+    #[derive(Serialize)]
+    struct LegacyBootstrapFixture {
         session_id: String,
         request_id: String,
         endpoint: Vec<u8>,
@@ -753,6 +851,23 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
             .expect("runtime directory should be private");
         path
+    }
+
+    fn channel_factory(
+        runtime_directory: &PathBuf,
+        request_start_timeout: Duration,
+        ipc_timeout: Duration,
+        max_frame_bytes: usize,
+    ) -> UnixSessionChannelFactory {
+        UnixSessionChannelFactory::new(
+            runtime_directory,
+            SessionChannelSettings::new(
+                request_start_timeout,
+                ipc_timeout,
+                max_frame_bytes,
+                "debug",
+            ),
+        )
     }
 
     fn request(request_id: RequestId) -> PortalRequest {
@@ -813,7 +928,7 @@ mod tests {
     #[tokio::test]
     async fn helper_attaches_receives_the_daemon_snapshot_and_returns_a_result() {
         let runtime = temporary_directory();
-        let factory = UnixSessionChannelFactory::new(
+        let factory = channel_factory(
             &runtime,
             Duration::from_secs(2),
             Duration::from_secs(2),
@@ -854,6 +969,7 @@ mod tests {
         let mut helper = SessionClient::connect(bootstrap)
             .await
             .expect("helper should authenticate");
+        assert_eq!(helper.log_level(), "debug");
         let received = helper
             .receive_task()
             .await
@@ -880,9 +996,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn helper_rejects_missing_or_unknown_bootstrap_log_levels() {
+        for missing_level in [false, true] {
+            let runtime = temporary_directory();
+            let factory = channel_factory(
+                &runtime,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                65_536,
+            );
+            let opened = factory
+                .open(RequestId::from_bytes([12; 16]))
+                .expect("channel should open");
+            let bootstrap = PathBuf::from(opened.bootstrap.argument());
+            let mut document = read_bootstrap_fixture(&bootstrap);
+            if missing_level {
+                let legacy = LegacyBootstrapFixture {
+                    session_id: document.session_id,
+                    request_id: document.request_id,
+                    endpoint: document.endpoint,
+                    credential: document.credential,
+                    ipc_timeout_ms: document.ipc_timeout_ms,
+                    max_frame_bytes: document.max_frame_bytes,
+                };
+                let mut bytes = Vec::new();
+                into_writer(&legacy, &mut bytes).expect("legacy bootstrap should encode");
+                fs::write(&bootstrap, bytes).expect("legacy bootstrap should replace fixture");
+                fs::set_permissions(&bootstrap, fs::Permissions::from_mode(0o600))
+                    .expect("bootstrap should remain private");
+            } else {
+                document.log_level = "verbose".to_owned();
+                write_bootstrap_fixture(&bootstrap, &document);
+            }
+            assert_eq!(
+                SessionClient::connect(&bootstrap).await.err(),
+                Some(SessionChannelError::BootstrapInvalid)
+            );
+            drop(opened.channel);
+            fs::remove_dir_all(runtime).expect("runtime directory should be removed");
+        }
+    }
+
+    #[tokio::test]
     async fn disabled_interaction_timeout_is_not_limited_by_the_ipc_timeout() {
         let runtime = temporary_directory();
-        let factory = UnixSessionChannelFactory::new(
+        let factory = channel_factory(
             &runtime,
             Duration::from_secs(2),
             Duration::from_secs(1),
@@ -917,7 +1075,7 @@ mod tests {
     #[tokio::test]
     async fn an_invalid_one_time_credential_is_rejected() {
         let runtime = temporary_directory();
-        let factory = UnixSessionChannelFactory::new(
+        let factory = channel_factory(
             &runtime,
             Duration::from_secs(2),
             Duration::from_secs(2),
@@ -958,7 +1116,7 @@ mod tests {
     async fn mismatched_session_and_request_ids_are_rejected() {
         for mismatch_session_id in [true, false] {
             let runtime = temporary_directory();
-            let factory = UnixSessionChannelFactory::new(
+            let factory = channel_factory(
                 &runtime,
                 Duration::from_secs(2),
                 Duration::from_secs(2),
@@ -998,7 +1156,7 @@ mod tests {
     #[tokio::test]
     async fn wrong_message_order_is_rejected_and_channel_drop_removes_bootstrap() {
         let runtime = temporary_directory();
-        let factory = UnixSessionChannelFactory::new(
+        let factory = channel_factory(
             &runtime,
             Duration::from_secs(2),
             Duration::from_secs(2),
@@ -1031,12 +1189,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_length_prefix_is_rejected() {
         let runtime = temporary_directory();
-        let factory = UnixSessionChannelFactory::new(
-            &runtime,
-            Duration::from_secs(2),
-            Duration::from_secs(2),
-            8,
-        );
+        let factory = channel_factory(&runtime, Duration::from_secs(2), Duration::from_secs(2), 8);
         let request_id = RequestId::from_bytes([6; 16]);
         let opened = factory
             .open(request_id.clone())

@@ -8,11 +8,14 @@ use termfilechooser_domain::LocalPath;
 use termfilechooser_execution_location::{
     ExecutionLocationId, ExecutionLocationRegistry, ExecutionPlacement, HostTerminalLocation,
 };
+use termfilechooser_logging::LoggingHandle;
 use termfilechooser_routing_protocol::ExactOperationRouter;
 use termfilechooser_session_channel::{
-    ChooserSettings, ExecutorCandidate, TaskLimits, UnixSessionChannelFactory,
+    ChooserSettings, ExecutorCandidate, SessionChannelSettings, TaskLimits,
+    UnixSessionChannelFactory,
 };
 use tokio::signal::ctrl_c;
+use tracing::{debug, error, info};
 use zbus::Connection;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -63,7 +66,7 @@ impl DaemonCommand {
 }
 
 impl Daemon {
-    pub async fn run() -> Result<(), Box<dyn Error>> {
+    pub async fn run(logger: &LoggingHandle) -> Result<(), Box<dyn Error>> {
         match DaemonCommand::parse(env::args_os().skip(1))? {
             DaemonCommand::Version => {
                 println!("termfilechooser-daemon {VERSION}");
@@ -74,7 +77,7 @@ impl Daemon {
                 Ok(())
             }
             DaemonCommand::CheckConfig(path) => Self::check_config(path),
-            DaemonCommand::Serve => Self::run_session().await,
+            DaemonCommand::Serve => Self::run_session(logger).await,
         }
     }
 
@@ -84,13 +87,21 @@ impl Daemon {
         Ok(())
     }
 
-    async fn run_session() -> Result<(), Box<dyn Error>> {
+    async fn run_session(logger: &LoggingHandle) -> Result<(), Box<dyn Error>> {
         let config = Config::load()?;
-        println!(
-            "starting termfilechooser-rs daemon with config schema {}",
-            config.schema_version()
+        logger.set_level(config.log_level())?;
+        info!(
+            schema_version = config.schema_version(),
+            "configuration loaded"
         );
-        let connection = Connection::session().await?;
+        info!("daemon starting");
+        let connection = Connection::session().await.inspect_err(|_| {
+            error!(
+                error_kind = "session_bus_connection",
+                "session bus connection failed"
+            );
+        })?;
+        debug!("session bus connected");
         let daemon_path = env::current_exe()?;
         let ui_path = daemon_path
             .parent()
@@ -100,11 +111,19 @@ impl Daemon {
             0 => None,
             milliseconds => Some(Duration::from_millis(milliseconds)),
         };
-        let channels = UnixSessionChannelFactory::from_runtime_environment(
-            Duration::from_millis(config.request_start_timeout_ms()),
-            Duration::from_millis(config.ipc_timeout_ms()),
-            config.max_frame_bytes(),
-        )?;
+        let channels =
+            UnixSessionChannelFactory::from_runtime_environment(SessionChannelSettings::new(
+                Duration::from_millis(config.request_start_timeout_ms()),
+                Duration::from_millis(config.ipc_timeout_ms()),
+                config.max_frame_bytes(),
+                config.log_level(),
+            ))
+            .inspect_err(|error| {
+                error!(
+                    error_code = error.code(),
+                    "session channel initialization failed"
+                );
+            })?;
         let mut locations = ExecutionLocationRegistry::default();
         for location in config.execution_locations() {
             locations.insert(Arc::new(HostTerminalLocation::new(
@@ -155,10 +174,25 @@ impl Daemon {
             config.max_parallel_requests(),
             Arc::new(runtime),
         ));
-        backend.register(&connection).await?;
-        connection.request_name(BACKEND_BUS_NAME).await?;
-        println!("owned session bus name {BACKEND_BUS_NAME}");
+        backend.register(&connection).await.inspect_err(|_| {
+            error!(
+                error_kind = "portal_interface_registration",
+                "portal interface registration failed"
+            );
+        })?;
+        info!("portal interface registered");
+        connection
+            .request_name(BACKEND_BUS_NAME)
+            .await
+            .inspect_err(|_| {
+                error!(
+                    error_kind = "session_bus_name_acquisition",
+                    "session bus name acquisition failed"
+                );
+            })?;
+        info!(bus_name = BACKEND_BUS_NAME, "session bus name acquired");
         Self::wait_for_shutdown().await?;
+        info!("daemon shutdown requested");
         drop(connection);
         Ok(())
     }

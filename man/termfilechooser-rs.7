@@ -45,6 +45,24 @@ for a complete configuration and
 .BR termfilechooser-daemon (1)
 for the config-check command.
 .PP
+.B [general].log_level
+controls project diagnostics from both processes. It accepts
+.BR error ,
+.BR warn ,
+.BR info ,
+.BR debug ,
+and
+.BR trace ,
+with
+.B info
+as the default. Log records go to standard error. The daemon sends the
+validated level to the helper in its private per-request bootstrap file.
+Request ID and operation fields connect request events across processes.
+Logs omit titles, application IDs, selected paths, manager arguments, bootstrap
+paths, credentials, frame payloads, and result-file bytes. Terminal prompts
+remain on standard output; manager output continues to inherit terminal
+streams.
+.PP
 The schema version remains
 .BR 1 ,
 but the current schema is incompatible with older files and rejects unknown

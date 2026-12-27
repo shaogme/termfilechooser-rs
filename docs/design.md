@@ -40,6 +40,7 @@ The workspace crates divide those responsibilities as follows:
 | --- | --- |
 | `domain` | Portal request and result types, Unix byte-preserving local paths, and request/result validation. |
 | `config` | TOML loading, schema validation, executor ordering, and compilation of configured routes. |
+| `logging` | Process logger initialization, stderr formatting, and runtime level updates. |
 | `routing-protocol` | Normalized operation names and the exact-operation router interface. |
 | `session-channel` | Private per-request Unix socket, bootstrap document, bounded CBOR frames, authentication, and task/result messages. |
 | `execution-location` | Execution-location registry and direct launch of the configured host terminal command. |
@@ -177,8 +178,9 @@ Unix socket and a bootstrap file. The implementation checks that the runtime
 directory is owned by the effective user and has mode `0700`; the private
 root and session directory use the same mode. The socket and bootstrap file
 use mode `0600`. The bootstrap document contains the endpoint, request and
-session IDs, a random 32-byte one-time credential, and the IPC limits. Only
-the bootstrap path is passed on the terminal command line.
+session IDs, a random 32-byte one-time credential, the configured log level,
+and the IPC limits. Only the bootstrap path is passed on the terminal command
+line.
 
 Both channel peers check Unix peer credentials and require the same effective
 UID. The helper presents the one-time credential when attaching. Messages are
@@ -188,6 +190,11 @@ The allowed exchange is attach, task, then result. Unexpected message order,
 wrong IDs, invalid bootstrap metadata, oversized frames, and timeouts fail the
 request. The daemon removes the session directory when the channel is dropped;
 the helper removes its per-request result workspace when its task ends.
+
+The daemon and helper create a request span with the same portal request ID
+and normalized operation. This lets logs from both processes be correlated
+without transferring log settings in launcher arguments or environment
+variables.
 
 `request_start_timeout_ms` bounds how long the daemon waits for the helper to
 attach. `ipc_timeout_ms` bounds individual IPC steps. A nonzero

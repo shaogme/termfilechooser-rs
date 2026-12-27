@@ -14,6 +14,7 @@ use termfilechooser_execution_location::ExecutionLocationError;
 use termfilechooser_routing_protocol::RequestOperation;
 use termfilechooser_session_channel::{ExecutionErrorCode, ExecutionResult, SessionChannelError};
 use tokio::sync::Semaphore;
+use tracing::{Instrument, debug, info_span, warn};
 use zbus::zvariant::OwnedValue;
 
 use crate::{options::PortalOptionDecoder, response::PortalResponseEncoder};
@@ -98,24 +99,66 @@ impl BackendService {
     ) -> (u32, HashMap<String, OwnedValue>) {
         let _handle_guard = match self.begin_handle(invocation.handle.clone()) {
             Ok(guard) => guard,
-            Err(()) => return PortalResponseEncoder::error(),
+            Err(()) => {
+                warn!(
+                    error_code = "duplicate_or_unavailable_handle",
+                    "portal request rejected"
+                );
+                return PortalResponseEncoder::error();
+            }
         };
         let _permit = match self.permits.clone().try_acquire_owned() {
             Ok(permit) => permit,
-            Err(_) => return PortalResponseEncoder::error(),
+            Err(_) => {
+                warn!(
+                    error_code = "parallel_capacity_exhausted",
+                    "portal request rejected"
+                );
+                return PortalResponseEncoder::error();
+            }
         };
         let request = match PortalOptionDecoder::decode(invocation) {
             Ok(request) => request,
-            Err(_) => return PortalResponseEncoder::error(),
+            Err(_) => {
+                warn!(
+                    error_code = "invalid_portal_options",
+                    "portal request rejected"
+                );
+                return PortalResponseEncoder::error();
+            }
         };
+        let operation = RequestOperation::from_request(&request);
+        let span = info_span!(
+            "portal_request",
+            request_id = %request.request_id.as_str(),
+            operation = operation.as_str()
+        );
         if RequestValidator::validate(&request).is_err() {
+            warn!(
+                request_id = %request.request_id.as_str(),
+                operation = operation.as_str(),
+                error_code = "request_validation_failed",
+                "portal request rejected"
+            );
             return PortalResponseEncoder::error();
         }
-        let outcome = match self.pipeline.execute(request.clone()).await {
+        let outcome = match self
+            .pipeline
+            .execute(request.clone())
+            .instrument(span)
+            .await
+        {
             Ok(result) => Self::validated_outcome(&request, result),
             Err(error) => Self::pipeline_failure(error),
         };
-        PortalResponseEncoder::encode(outcome)
+        let response = PortalResponseEncoder::encode(outcome);
+        debug!(
+            request_id = %request.request_id.as_str(),
+            operation = operation.as_str(),
+            response_code = response.0,
+            "portal response completed"
+        );
+        response
     }
 
     fn begin_handle(&self, handle: String) -> Result<ActiveHandleGuard, ()> {
@@ -135,7 +178,14 @@ impl BackendService {
             ExecutionResult::Selected(selected) => {
                 match ResultValidator::validate(request, selected) {
                     Ok(results) => RequestOutcome::Success(results),
-                    Err(error) => RequestOutcome::Failed(error),
+                    Err(error) => {
+                        warn!(
+                            request_id = %request.request_id.as_str(),
+                            error_code = "result_validation_failed",
+                            "helper result rejected"
+                        );
+                        RequestOutcome::Failed(error)
+                    }
                 }
             }
             ExecutionResult::Cancelled => RequestOutcome::Cancelled,

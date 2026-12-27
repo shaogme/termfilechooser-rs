@@ -12,6 +12,7 @@ use std::{
 use termfilechooser_routing_protocol::RouteDecision;
 use termfilechooser_session_channel::SessionBootstrap;
 use tokio::process::{Child, Command};
+use tracing::{debug, error, warn};
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ExecutionLocationId(String);
@@ -57,6 +58,16 @@ pub enum ExecutionLocationError {
     ProcessFailed(Option<i32>),
 }
 
+impl ExecutionLocationError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidLauncher => "invalid_launcher",
+            Self::SpawnFailed(_) => "spawn_failed",
+            Self::ProcessFailed(_) => "process_failed",
+        }
+    }
+}
+
 impl Display for ExecutionLocationError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
@@ -78,6 +89,7 @@ impl StdError for ExecutionLocationError {}
 
 pub struct ExecutionHandle {
     child: Child,
+    location_id: ExecutionLocationId,
 }
 
 pub trait ExecutionLocation: Send + Sync {
@@ -148,9 +160,19 @@ impl ExecutionLocation for HostTerminalLocation {
 
     fn launch(&self, request: LaunchRequest) -> Result<ExecutionHandle, ExecutionLocationError> {
         let Some(program) = self.launcher.first() else {
+            warn!(
+                location_id = self.id.as_str(),
+                error_code = "invalid_launcher",
+                "terminal launcher is invalid"
+            );
             return Err(ExecutionLocationError::InvalidLauncher);
         };
         if program.is_empty() {
+            warn!(
+                location_id = self.id.as_str(),
+                error_code = "invalid_launcher",
+                "terminal launcher is invalid"
+            );
             return Err(ExecutionLocationError::InvalidLauncher);
         }
         let arguments = self.launcher[1..]
@@ -165,21 +187,46 @@ impl ExecutionLocation for HostTerminalLocation {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|error| ExecutionLocationError::SpawnFailed(error.kind()))?;
-        Ok(ExecutionHandle { child })
+            .map_err(|error| {
+                error!(
+                    location_id = self.id.as_str(),
+                    error_kind = ?error.kind(),
+                    error_code = "spawn_failed",
+                    "terminal process could not start"
+                );
+                ExecutionLocationError::SpawnFailed(error.kind())
+            })?;
+        debug!(location_id = self.id.as_str(), "terminal process started");
+        Ok(ExecutionHandle {
+            child,
+            location_id: self.id.clone(),
+        })
     }
 }
 
 impl ExecutionHandle {
     pub async fn wait(&mut self) -> Result<(), ExecutionLocationError> {
-        let status = self
-            .child
-            .wait()
-            .await
-            .map_err(|error| ExecutionLocationError::SpawnFailed(error.kind()))?;
+        let status = self.child.wait().await.map_err(|error| {
+            error!(
+                location_id = self.location_id.as_str(),
+                error_kind = ?error.kind(),
+                error_code = "wait_failed",
+                "terminal process status could not be read"
+            );
+            ExecutionLocationError::SpawnFailed(error.kind())
+        })?;
         if status.success() {
+            debug!(
+                location_id = self.location_id.as_str(),
+                "terminal process exited successfully"
+            );
             Ok(())
         } else {
+            warn!(
+                location_id = self.location_id.as_str(),
+                exit_code = status.code(),
+                "terminal process exited unsuccessfully"
+            );
             Err(ExecutionLocationError::ProcessFailed(status.code()))
         }
     }
@@ -199,7 +246,9 @@ mod tests {
     use termfilechooser_routing_protocol::{
         ExecutorId, RequestOperation, RouteDecision, RouteMatchReason,
     };
-    use termfilechooser_session_channel::{SessionChannelFactory, UnixSessionChannelFactory};
+    use termfilechooser_session_channel::{
+        SessionChannelFactory, SessionChannelSettings, UnixSessionChannelFactory,
+    };
 
     use super::{
         ExecutionLocation, ExecutionLocationError, ExecutionLocationId, ExecutionPlacement,
@@ -236,9 +285,12 @@ mod tests {
             .expect("runtime directory should be private");
         let factory = UnixSessionChannelFactory::new(
             &runtime,
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-            65_536,
+            SessionChannelSettings::new(
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                65_536,
+                "info",
+            ),
         );
         let opened = factory
             .open(RequestId::from_bytes([8; 16]))

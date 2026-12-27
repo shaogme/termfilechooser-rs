@@ -75,7 +75,7 @@ termfilechooser-daemon --check-config ~/.config/termfilechooser-rs/config.toml
 
 | Setting | Default | Accepted values and behavior |
 | --- | --- | --- |
-| `log_level` | `"info"` | `error`, `warn`, `info`, `debug`, or `trace`; validated but not connected to a logging framework. |
+| `log_level` | `"info"` | `error`, `warn`, `info`, `debug`, or `trace`; controls project logs from the daemon and UI helper, written to standard error. |
 | `max_parallel_requests` | `4` | Integer from `1` through `64`. Over-capacity calls fail immediately. |
 | `request_start_timeout_ms` | `10000` | Integer from `100` through `120000`; maximum time for the helper to attach after launch. |
 | `interaction_timeout_ms` | `0` | `0` disables the interaction timeout. Otherwise, `1000` through `86400000`; covers manager execution and helper prompts. |
@@ -89,10 +89,19 @@ termfilechooser-daemon --check-config ~/.config/termfilechooser-rs/config.toml
 
 The Unix transport uses a private directory below `$XDG_RUNTIME_DIR`, a
 `0600` socket, same-UID peer credentials, a random one-time credential, and
-length-prefixed CBOR frames. The daemon writes the endpoint and credential to
-a `0600` bootstrap file in the session directory and passes only that file's
-path to the helper. The file is removed with the channel when a request ends
-or is cancelled.
+length-prefixed CBOR frames. The daemon writes the endpoint, credential, and
+validated log level to a `0600` bootstrap file in the session directory and
+passes only that file's path to the helper. The file is removed with the
+channel when a request ends or is cancelled.
+
+`error` records failures that stop a request or process. `warn` records
+rejected requests and invalid external results. `info` records daemon startup,
+configuration loading, bus registration, and shutdown. `debug` records request
+and manager stages; `trace` records session protocol stages. Project logs do
+not include portal titles, application IDs, selected paths, raw options,
+manager command arguments, bootstrap paths, credentials, frame payloads, or
+result-file bytes. Manager output is inherited by the terminal and is outside
+the project logger.
 
 ### `[chooser]`
 

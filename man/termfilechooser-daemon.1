@@ -60,6 +60,20 @@ and
 configuration is rejected. See
 .BR termfilechooser-rs (7)
 for the complete schema and manager result protocol.
+.PP
+The
+.B [general].log_level
+setting accepts
+.BR error ,
+.BR warn ,
+.BR info ,
+.BR debug ,
+or
+.BR trace ;
+the default is
+.BR info .
+Project diagnostics from the daemon and helper are written to standard error.
+Successful help, version, and config-check output remains on standard output.
 .SH FILES
 .TP
 .I share/xdg-desktop-portal/portals/termfilechooser-rs.portal

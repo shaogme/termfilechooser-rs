@@ -88,6 +88,11 @@ daemon loads and freezes this file once at startup; the helper receives the
 resolved request task over its session channel. Restart the portal backend
 after changing the file.
 
+The `[general].log_level` setting controls project diagnostics in both the
+daemon and UI helper. It defaults to `info`; logs are written to standard
+error. Terminal prompts remain on standard output, and manager processes keep
+their inherited terminal streams.
+
 Here is a small configuration with one executor and two explicit routes:
 
 ```toml

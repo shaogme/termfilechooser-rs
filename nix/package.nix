@@ -20,6 +20,7 @@ rustPlatform.buildRustPackage {
     install -Dm644 ${../LICENSE} $out/share/doc/termfilechooser-rs/LICENSE
     install -Dm644 ${../docs/config.md} $out/share/doc/termfilechooser-rs/config.md
     install -Dm644 ${../docs/design.md} $out/share/doc/termfilechooser-rs/design.md
+    install -Dm644 ${../docs/logging.md} $out/share/doc/termfilechooser-rs/logging.md
     install -Dm644 ${../docs/support.md} $out/share/doc/termfilechooser-rs/support.md
     install -Dm644 ${../docs/tests.md} $out/share/doc/termfilechooser-rs/tests.md
     mkdir -p $out/share/dbus-1/services

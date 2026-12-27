@@ -57,6 +57,7 @@ pkgs.testers.runNixOSTest {
     machine.succeed("install -d -m 0700 -o portal-test -g users /run/user/1200")
     machine.succeed("test -s ${package}/share/man/man1/termfilechooser-daemon.1.gz")
     machine.succeed("test -s ${package}/share/doc/termfilechooser-rs/support.md")
+    machine.succeed("test -s ${package}/share/doc/termfilechooser-rs/logging.md")
     machine.succeed("su - portal-test -c 'TFC_VM_PORTAL_CLIENT_PROBE=${portalClientProbe}/bin/portal-client-probe XDG_RUNTIME_DIR=/run/user/1200 XDG_CURRENT_DESKTOP=acceptance XDG_DATA_DIRS=/run/current-system/sw/share ${chooserProbe} org.freedesktop.impl.portal.desktop.termfilechooser_rs'")
   '';
 }

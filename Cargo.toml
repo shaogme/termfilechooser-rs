@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/domain",
+    "crates/logging",
     "crates/config",
     "crates/routing-protocol",
     "crates/session-channel",
@@ -20,6 +21,8 @@ rust-version = "1.89"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry"] }
 ciborium = "0.2"
 getrandom = "0.3"
 libc = "0.2"
@@ -35,4 +38,5 @@ termfilechooser-session-channel = { path = "crates/session-channel" }
 termfilechooser-execution-location = { path = "crates/execution-location" }
 termfilechooser-manager = { path = "crates/manager" }
 termfilechooser-terminal-ui = { path = "crates/terminal-ui" }
+termfilechooser-logging = { path = "crates/logging" }
 

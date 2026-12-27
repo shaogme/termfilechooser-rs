@@ -1,4 +1,9 @@
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use termfilechooser_domain::{LocalPath, PortalRequest};
 use termfilechooser_execution_location::{
@@ -12,6 +17,7 @@ use termfilechooser_session_channel::{
     SessionChannelFactory, TaskLimits,
 };
 use tokio::{pin, select, time::timeout};
+use tracing::{debug, error, trace, warn};
 
 use crate::service::{RequestExecutionError, RequestFuture, RequestPipeline};
 
@@ -76,8 +82,16 @@ impl BackendRuntime {
         };
         let decision = self.router.route(&query, &self.routes);
         let executor_ids = match &decision {
-            RouteDecision::Matched { candidates, .. } => candidates,
+            RouteDecision::Matched { candidates, .. } => {
+                debug!(candidate_count = candidates.len(), "request route matched");
+                candidates
+            }
             RouteDecision::NoRoute { operation } => {
+                warn!(
+                    operation = operation.as_str(),
+                    error_code = "no_route",
+                    "request route missed"
+                );
                 return Err(RequestExecutionError::NoRoute(*operation));
             }
         };
@@ -85,6 +99,10 @@ impl BackendRuntime {
             .iter()
             .map(|id| {
                 self.executors.get(id.as_str()).cloned().ok_or_else(|| {
+                    error!(
+                        error_code = "executor_catalog_mismatch",
+                        "request route references an unavailable executor"
+                    );
                     RequestExecutionError::ExecutorCatalogMismatch(id.as_str().to_owned())
                 })
             })
@@ -92,12 +110,26 @@ impl BackendRuntime {
         let opened = self
             .channels
             .open(request.request_id.clone())
-            .map_err(RequestExecutionError::SessionChannel)?;
-        let location_id = self
-            .placement
-            .resolve(&decision)
-            .ok_or(RequestExecutionError::NoRoute(query.operation))?;
+            .map_err(|error| {
+                error!(
+                    error_code = error.code(),
+                    "session channel could not be opened"
+                );
+                RequestExecutionError::SessionChannel(error)
+            })?;
+        trace!("session channel opened");
+        let location_id = self.placement.resolve(&decision).ok_or_else(|| {
+            warn!(
+                error_code = "execution_placement_missing",
+                "request placement could not be resolved"
+            );
+            RequestExecutionError::NoRoute(query.operation)
+        })?;
         let location = self.locations.get(location_id).ok_or_else(|| {
+            error!(
+                error_code = "location_not_found",
+                "configured execution location is unavailable"
+            );
             RequestExecutionError::LocationNotFound(location_id.as_str().to_owned())
         })?;
         let title = Self::display_title(&format!("{}: {}", self.title_format, request.title));
@@ -115,6 +147,10 @@ impl BackendRuntime {
                 bootstrap: opened.bootstrap,
             })
             .map_err(RequestExecutionError::ExecutionLocation)?;
+        debug!(
+            location_id = location_id.as_str(),
+            "terminal helper started"
+        );
         self.exchange(channel, handle, task).await
     }
 
@@ -129,7 +165,12 @@ impl BackendRuntime {
         select! {
             biased;
             result = &mut exchange => {
-                let result = result.map_err(RequestExecutionError::SessionChannel)?;
+                let result = result.map_err(|error| {
+                    if error.code() != "authentication_failed" {
+                        error!(error_code = error.code(), "helper session failed");
+                    }
+                    RequestExecutionError::SessionChannel(error)
+                })?;
                 drop(handle);
                 Ok(result)
             }
@@ -137,7 +178,10 @@ impl BackendRuntime {
                 status.map_err(RequestExecutionError::ExecutionLocation)?;
                 match timeout(Duration::from_millis(250), &mut exchange).await {
                     Ok(result) => result.map_err(RequestExecutionError::SessionChannel),
-                    Err(_) => Err(RequestExecutionError::HelperExited),
+                    Err(_) => {
+                        warn!(error_code = "helper_exited_before_result", "terminal helper exited before returning a result");
+                        Err(RequestExecutionError::HelperExited)
+                    }
                 }
             }
         }
@@ -177,6 +221,26 @@ impl BackendRuntime {
 
 impl RequestPipeline for BackendRuntime {
     fn execute(&self, request: PortalRequest) -> RequestFuture<'_> {
-        Box::pin(async move { self.execute_request(request).await })
+        Box::pin(async move {
+            let request_id = request.request_id.as_str().to_owned();
+            let operation = RequestOperation::from_request(&request);
+            let started = Instant::now();
+            let result = self.execute_request(request).await;
+            let elapsed_ms = started.elapsed().as_millis();
+            let result_kind = match &result {
+                Ok(ExecutionResult::Selected(_)) => "selected",
+                Ok(ExecutionResult::Cancelled) => "cancelled",
+                Ok(ExecutionResult::Failed(_)) => "failed",
+                Err(_) => "error",
+            };
+            debug!(
+                request_id,
+                operation = operation.as_str(),
+                elapsed_ms,
+                result = result_kind,
+                "request execution completed"
+            );
+            result
+        })
     }
 }
