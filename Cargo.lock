@@ -559,16 +559,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde_bytes"
-version = "0.11.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5d440709e79d88e51ac01c4b72fc6cb7314017bb7da9eeff678aa94c10e3ea8"
-dependencies = [
- "serde",
- "serde_core",
-]
-
-[[package]]
 name = "serde_core"
 version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -696,9 +686,10 @@ dependencies = [
 name = "termfilechooser-backend"
 version = "0.1.0"
 dependencies = [
- "libc",
  "termfilechooser-domain",
- "termfilechooser-ui-protocol",
+ "termfilechooser-execution-location",
+ "termfilechooser-routing-protocol",
+ "termfilechooser-session-channel",
  "tokio",
  "zbus",
 ]
@@ -708,6 +699,8 @@ name = "termfilechooser-config"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "termfilechooser-domain",
+ "termfilechooser-routing-protocol",
  "toml",
 ]
 
@@ -717,6 +710,10 @@ version = "0.1.0"
 dependencies = [
  "termfilechooser-backend",
  "termfilechooser-config",
+ "termfilechooser-domain",
+ "termfilechooser-execution-location",
+ "termfilechooser-routing-protocol",
+ "termfilechooser-session-channel",
  "tokio",
  "zbus",
 ]
@@ -731,21 +728,51 @@ dependencies = [
 ]
 
 [[package]]
+name = "termfilechooser-execution-location"
+version = "0.1.0"
+dependencies = [
+ "termfilechooser-domain",
+ "termfilechooser-routing-protocol",
+ "termfilechooser-session-channel",
+ "tokio",
+]
+
+[[package]]
 name = "termfilechooser-manager"
 version = "0.1.0"
 dependencies = [
- "termfilechooser-config",
  "termfilechooser-domain",
+ "termfilechooser-session-channel",
+]
+
+[[package]]
+name = "termfilechooser-routing-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "termfilechooser-domain",
+]
+
+[[package]]
+name = "termfilechooser-session-channel"
+version = "0.1.0"
+dependencies = [
+ "ciborium",
+ "getrandom 0.3.4",
+ "libc",
+ "serde",
+ "termfilechooser-domain",
+ "tokio",
 ]
 
 [[package]]
 name = "termfilechooser-terminal-ui"
 version = "0.1.0"
 dependencies = [
- "termfilechooser-config",
  "termfilechooser-domain",
  "termfilechooser-manager",
- "termfilechooser-ui-protocol",
+ "termfilechooser-routing-protocol",
+ "termfilechooser-session-channel",
  "tokio",
 ]
 
@@ -754,19 +781,6 @@ name = "termfilechooser-ui"
 version = "0.1.0"
 dependencies = [
  "termfilechooser-terminal-ui",
-]
-
-[[package]]
-name = "termfilechooser-ui-protocol"
-version = "0.1.0"
-dependencies = [
- "ciborium",
- "getrandom 0.3.4",
- "serde",
- "serde_bytes",
- "termfilechooser-backend",
- "termfilechooser-domain",
- "tokio",
 ]
 
 [[package]]

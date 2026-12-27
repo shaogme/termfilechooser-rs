@@ -12,7 +12,7 @@ scenario_file="$HOME/.manager-vm-active-scenario"
 marker_directory="$HOME/.manager-vm-markers"
 transcript_directory="$HOME/.manager-vm-transcripts"
 save_target="$fixture_root/save-start/save directory # \$/save target # \$.txt"
-session_root="$runtime_directory/termfilechooser-rs-manager-vm"
+session_root="$runtime_directory/termfilechooser-rs"
 
 mkdir -p "$runtime_directory" "$config_directory" "$fixture_root" "$chooser_directory" "$marker_directory" "$transcript_directory"
 chmod 700 "$runtime_directory"
@@ -65,41 +65,62 @@ schema_version = 1
 [general]
 request_start_timeout_ms = 10000
 interaction_timeout_ms = 0
-ipc_timeout_ms = 5000
-runtime_subdir = "termfilechooser-rs-manager-vm"
 
-[terminal]
-launcher = ["${TFC_VM_TERMINAL_PTY}", "{ui}", "--session", "{session}", "--title", "{title}"]
+[session_channel]
+ipc_timeout_ms = 5000
+
+[placement]
+default_location = "host"
+
+[[execution_locations]]
+id = "host"
+launcher = ["${TFC_VM_TERMINAL_PTY}", "-title", "{title}", "-e", "{ui}", "--session-bootstrap", "{session_bootstrap}"]
 title_format = "Manager VM acceptance"
 
-[[managers]]
+[[executors]]
 id = "yazi"
 display_name = "Yazi"
 sort_order = 10
 command = ["${TFC_VM_YAZI_WRAPPER}", "{operation}", "{start_directory}", "{result_file}"]
-capabilities = ["open-file", "open-multiple-files"]
 
-[[managers]]
+[[executors]]
 id = "ranger"
 display_name = "ranger"
 sort_order = 20
 command = ["${TFC_VM_RANGER_WRAPPER}", "{operation}", "{start_directory}", "{result_file}"]
-capabilities = ["open-file", "open-multiple-files", "open-directory", "save-directory"]
 
-[[managers]]
+[[executors]]
 id = "multiple-directory"
 display_name = "Multiple directory fixture"
 sort_order = 30
 command = ["$chooser_directory/multiple-directory", "{operation}", "{start_directory}", "{result_file}"]
-capabilities = ["open-directory", "open-multiple-directories"]
 
 [chooser]
 initial_directory = "home"
-empty_selection = "cancel"
 
 [limits]
 max_uri_count = 256
 max_path_bytes = 4096
+
+[[routes]]
+operation = "open-file"
+executors = ["yazi", "ranger"]
+
+[[routes]]
+operation = "open-multiple-files"
+executors = ["yazi", "ranger"]
+
+[[routes]]
+operation = "open-directory"
+executors = ["ranger", "multiple-directory"]
+
+[[routes]]
+operation = "open-multiple-directories"
+executors = ["multiple-directory"]
+
+[[routes]]
+operation = "save-directory"
+executors = ["ranger"]
 CONFIG
 
 export TFC_VM_FIXTURE_ROOT="$fixture_root"
@@ -283,4 +304,4 @@ for transcript_file in "$transcript_directory"/*.expect.log; do
     printf 'expect_transcript=%s\n' "$transcript_file"
     cat "$transcript_file"
 done
-printf '%s\n' 'manager VM acceptance passed: real Yazi/ranger chooser flows, writable-open results, exact multi-directory capability filtering, portal URIs, cancellation, errors, SaveFile, and session cleanup'
+printf '%s\n' 'manager VM acceptance passed: real Yazi/ranger chooser flows, writable-open results, exact multi-directory route selection, portal URIs, cancellation, errors, SaveFile, and session cleanup'

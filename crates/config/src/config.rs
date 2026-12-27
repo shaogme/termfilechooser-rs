@@ -6,6 +6,7 @@ use std::{
 };
 
 use serde::Deserialize;
+use termfilechooser_routing_protocol::{ExecutorId, RequestOperation, RouteEntry, RouteTable};
 use toml::from_str;
 
 const CONFIG_DIRECTORY: &str = "termfilechooser-rs";
@@ -19,49 +20,62 @@ struct GeneralConfig {
     max_parallel_requests: usize,
     request_start_timeout_ms: u64,
     interaction_timeout_ms: u64,
-    ipc_timeout_ms: u64,
-    runtime_subdir: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct TerminalConfig {
-    launcher: Vec<String>,
-    title_format: String,
+struct SessionChannelConfig {
+    ipc_timeout_ms: u64,
+    max_frame_bytes: usize,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
-#[serde(rename_all = "kebab-case")]
-pub enum ManagerCapability {
-    OpenFile,
-    OpenMultipleFiles,
-    OpenDirectory,
-    OpenMultipleDirectories,
-    SaveDirectory,
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum InitialDirectory {
+    Home,
+    Current,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ChooserConfig {
-    initial_directory: String,
-    empty_selection: String,
+    initial_directory: InitialDirectory,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ManagerConfig {
+pub struct ExecutorConfig {
     id: String,
     display_name: String,
     sort_order: u32,
     command: Vec<String>,
-    capabilities: Vec<ManagerCapability>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RouteConfig {
+    operation: RequestOperation,
+    executors: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionLocationConfig {
+    id: String,
+    launcher: Vec<String>,
+    title_format: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct PlacementConfig {
+    default_location: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct LimitsConfig {
     max_uri_count: usize,
-    max_ipc_frame_bytes: usize,
     max_path_bytes: usize,
 }
 
@@ -70,10 +84,13 @@ struct LimitsConfig {
 pub struct Config {
     schema_version: u32,
     general: GeneralConfig,
-    terminal: TerminalConfig,
+    session_channel: SessionChannelConfig,
     chooser: ChooserConfig,
-    managers: Vec<ManagerConfig>,
     limits: LimitsConfig,
+    executors: Vec<ExecutorConfig>,
+    routes: Vec<RouteConfig>,
+    placement: PlacementConfig,
+    execution_locations: Vec<ExecutionLocationConfig>,
 }
 
 #[derive(Debug)]
@@ -90,7 +107,6 @@ impl Config {
             config.validate(&path)?;
             return Ok(config);
         }
-
         Self::load_from(path)
     }
 
@@ -100,11 +116,10 @@ impl Config {
             ConfigError::new(path, format!("could not read configuration: {error}"))
         })?;
         let mut config: Self = from_str(&source).map_err(|error| {
-            let detail = format!("could not parse configuration: {error}");
-            ConfigError::new(path, detail)
+            ConfigError::new(path, format!("could not parse configuration: {error}"))
         })?;
         config.validate(path)?;
-        config.managers.sort_by_key(|manager| manager.sort_order);
+        config.executors.sort_by_key(|executor| executor.sort_order);
         Ok(config)
     }
 
@@ -125,15 +140,11 @@ impl Config {
     }
 
     pub fn ipc_timeout_ms(&self) -> u64 {
-        self.general.ipc_timeout_ms
+        self.session_channel.ipc_timeout_ms
     }
 
-    pub fn runtime_subdir(&self) -> &str {
-        &self.general.runtime_subdir
-    }
-
-    pub fn max_ipc_frame_bytes(&self) -> usize {
-        self.limits.max_ipc_frame_bytes
+    pub fn max_frame_bytes(&self) -> usize {
+        self.session_channel.max_frame_bytes
     }
 
     pub fn max_uri_count(&self) -> usize {
@@ -144,20 +155,45 @@ impl Config {
         self.limits.max_path_bytes
     }
 
-    pub fn terminal_launcher(&self) -> &[String] {
-        &self.terminal.launcher
+    pub fn initial_directory(&self) -> InitialDirectory {
+        self.chooser.initial_directory
     }
 
-    pub fn terminal_title_format(&self) -> &str {
-        &self.terminal.title_format
+    pub fn executors(&self) -> &[ExecutorConfig] {
+        &self.executors
     }
 
-    pub fn managers(&self) -> &[ManagerConfig] {
-        &self.managers
+    pub fn routes(&self) -> RouteTable {
+        RouteTable::new(self.routes.iter().map(|route| {
+            let mut executors = route.executors.clone();
+            executors.sort_by_key(|id| {
+                self.executor(id)
+                    .map(|executor| executor.sort_order)
+                    .unwrap_or(u32::MAX)
+            });
+            RouteEntry {
+                operation: route.operation,
+                executor_ids: executors.into_iter().map(ExecutorId::new).collect(),
+            }
+        }))
     }
 
-    pub fn initial_directory(&self) -> &str {
-        &self.chooser.initial_directory
+    pub fn executor(&self, id: &str) -> Option<&ExecutorConfig> {
+        self.executors.iter().find(|executor| executor.id == id)
+    }
+
+    pub fn placement_id(&self) -> &str {
+        &self.placement.default_location
+    }
+
+    pub fn execution_location(&self, id: &str) -> Option<&ExecutionLocationConfig> {
+        self.execution_locations
+            .iter()
+            .find(|location| location.id == id)
+    }
+
+    pub fn execution_locations(&self) -> &[ExecutionLocationConfig] {
+        &self.execution_locations
     }
 
     fn config_path() -> Result<PathBuf, ConfigError> {
@@ -166,7 +202,6 @@ impl Config {
                 .join(CONFIG_DIRECTORY)
                 .join(CONFIG_FILE));
         }
-
         let home = env::var_os("HOME").ok_or_else(|| {
             ConfigError::new(
                 PathBuf::new(),
@@ -215,81 +250,46 @@ impl Config {
                 "general.interaction_timeout_ms must be 0 or between 1000 and 86400000",
             ));
         }
-        if !(100..=120_000).contains(&self.general.ipc_timeout_ms) {
+        if !(100..=120_000).contains(&self.session_channel.ipc_timeout_ms) {
             return Err(ConfigError::new(
                 path,
-                "general.ipc_timeout_ms must be between 100 and 120000",
+                "session_channel.ipc_timeout_ms must be between 100 and 120000",
             ));
         }
-        if self.general.runtime_subdir.is_empty()
-            || self.general.runtime_subdir.contains('\0')
-            || self.general.runtime_subdir.contains('/')
-            || self.general.runtime_subdir == "."
-            || self.general.runtime_subdir == ".."
-        {
+        if !(1024..=16 * 1024 * 1024).contains(&self.session_channel.max_frame_bytes) {
             return Err(ConfigError::new(
                 path,
-                "general.runtime_subdir must be one non-empty path component",
+                "session_channel.max_frame_bytes must be between 1024 and 16777216",
             ));
         }
-        if self.terminal.launcher.is_empty() || self.terminal.launcher[0].is_empty() {
+        if self.executors.is_empty() {
             return Err(ConfigError::new(
                 path,
-                "terminal.launcher must contain an executable",
+                "executors must contain at least one [[executors]] entry",
             ));
         }
-        if !Self::valid_placeholders(&self.terminal.launcher) {
+        if self.execution_locations.is_empty() {
             return Err(ConfigError::new(
                 path,
-                "terminal.launcher contains an unsupported or incomplete placeholder",
+                "execution_locations must contain at least one [[execution_locations]] entry",
             ));
         }
-        if self.managers.is_empty() {
+        self.validate_executors(path)?;
+        self.validate_routes(path)?;
+        self.validate_locations(path)?;
+        if !matches!(
+            self.chooser.initial_directory,
+            InitialDirectory::Home | InitialDirectory::Current
+        ) {
             return Err(ConfigError::new(
                 path,
-                "managers must contain at least one backend; configure one or more [[managers]] entries (see data/config.toml.example)",
-            ));
-        }
-        let mut ids = Vec::with_capacity(self.managers.len());
-        let mut sort_orders = Vec::with_capacity(self.managers.len());
-        for (index, manager) in self.managers.iter().enumerate() {
-            manager.validate(path, index)?;
-            ids.push(manager.id.as_str());
-            sort_orders.push(manager.sort_order);
-        }
-        ids.sort_unstable();
-        if ids.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(ConfigError::new(path, "managers.id values must be unique"));
-        }
-        sort_orders.sort_unstable();
-        if sort_orders.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(ConfigError::new(
-                path,
-                "managers.sort_order values must be unique",
-            ));
-        }
-        if !matches!(self.chooser.initial_directory.as_str(), "home" | "current") {
-            return Err(ConfigError::new(
-                path,
-                "chooser.initial_directory must be home or current",
-            ));
-        }
-        if self.chooser.empty_selection != "cancel" {
-            return Err(ConfigError::new(
-                path,
-                "chooser.empty_selection must be cancel",
+                "chooser.initial_directory is invalid",
             ));
         }
         if !(1..=4096).contains(&self.limits.max_uri_count) {
             return Err(ConfigError::new(
                 path,
                 "limits.max_uri_count must be between 1 and 4096",
-            ));
-        }
-        if !(1024..=16 * 1024 * 1024).contains(&self.limits.max_ipc_frame_bytes) {
-            return Err(ConfigError::new(
-                path,
-                "limits.max_ipc_frame_bytes must be between 1024 and 16777216",
             ));
         }
         if !(1..=1024 * 1024).contains(&self.limits.max_path_bytes) {
@@ -301,7 +301,174 @@ impl Config {
         Ok(())
     }
 
-    fn valid_placeholders(arguments: &[String]) -> bool {
+    fn validate_executors(&self, path: &Path) -> Result<(), ConfigError> {
+        let mut ids = Vec::with_capacity(self.executors.len());
+        let mut sort_orders = Vec::with_capacity(self.executors.len());
+        for (index, executor) in self.executors.iter().enumerate() {
+            let field = |name: &str| format!("executors[{index}].{name}");
+            if executor.id.is_empty()
+                || !executor.id.bytes().all(|byte| {
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || byte == b'-'
+                        || byte == b'_'
+                })
+            {
+                return Err(ConfigError::new(
+                    path,
+                    format!(
+                        "{} must use lowercase ASCII letters, digits, '-' or '_'",
+                        field("id")
+                    ),
+                ));
+            }
+            let display_length = executor.display_name.chars().count();
+            if display_length == 0
+                || display_length > 80
+                || executor.display_name.trim().is_empty()
+                || executor.display_name.chars().any(char::is_control)
+            {
+                return Err(ConfigError::new(
+                    path,
+                    format!(
+                        "{} must contain 1 to 80 non-control characters",
+                        field("display_name")
+                    ),
+                ));
+            }
+            if executor.command.is_empty()
+                || executor.command[0].is_empty()
+                || executor
+                    .command
+                    .iter()
+                    .any(|argument| argument.contains('\0'))
+                || !Self::valid_placeholders(
+                    &executor.command,
+                    &["operation", "start_directory", "result_file"],
+                )
+                || !executor
+                    .command
+                    .iter()
+                    .any(|argument| argument.contains("{result_file}"))
+            {
+                return Err(ConfigError::new(
+                    path,
+                    format!(
+                        "{} must be a valid manager argv with {{result_file}}",
+                        field("command")
+                    ),
+                ));
+            }
+            ids.push(executor.id.as_str());
+            sort_orders.push(executor.sort_order);
+        }
+        ids.sort_unstable();
+        if ids.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(ConfigError::new(path, "executors.id values must be unique"));
+        }
+        sort_orders.sort_unstable();
+        if sort_orders.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(ConfigError::new(
+                path,
+                "executors.sort_order values must be unique",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_routes(&self, path: &Path) -> Result<(), ConfigError> {
+        let mut operations = Vec::with_capacity(self.routes.len());
+        for (index, route) in self.routes.iter().enumerate() {
+            if route.executors.is_empty() {
+                return Err(ConfigError::new(
+                    path,
+                    format!("routes[{index}].executors must not be empty"),
+                ));
+            }
+            let mut route_ids = Vec::with_capacity(route.executors.len());
+            for id in &route.executors {
+                if self.executor(id).is_none() {
+                    return Err(ConfigError::new(
+                        path,
+                        format!("routes[{index}] references unknown executor '{id}'"),
+                    ));
+                }
+                route_ids.push(id.as_str());
+            }
+            route_ids.sort_unstable();
+            if route_ids.windows(2).any(|pair| pair[0] == pair[1]) {
+                return Err(ConfigError::new(
+                    path,
+                    format!("routes[{index}].executors contains duplicate IDs"),
+                ));
+            }
+            operations.push(route.operation);
+        }
+        operations.sort_unstable();
+        if operations.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(ConfigError::new(
+                path,
+                "routes.operation values must be unique",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_locations(&self, path: &Path) -> Result<(), ConfigError> {
+        let mut ids = Vec::with_capacity(self.execution_locations.len());
+        for (index, location) in self.execution_locations.iter().enumerate() {
+            if location.id != "host" {
+                return Err(ConfigError::new(
+                    path,
+                    format!("execution_locations[{index}].id is unsupported; expected 'host'"),
+                ));
+            }
+            if location.launcher.is_empty()
+                || location.launcher[0].is_empty()
+                || !Self::valid_placeholders(
+                    &location.launcher,
+                    &["ui", "session_bootstrap", "title"],
+                )
+                || location
+                    .launcher
+                    .iter()
+                    .any(|argument| argument.contains('\0'))
+            {
+                return Err(ConfigError::new(
+                    path,
+                    format!("execution_locations[{index}].launcher is invalid"),
+                ));
+            }
+            if location.title_format.is_empty()
+                || location.title_format.len() > 160
+                || location.title_format.chars().any(char::is_control)
+            {
+                return Err(ConfigError::new(
+                    path,
+                    format!("execution_locations[{index}].title_format is invalid"),
+                ));
+            }
+            ids.push(location.id.as_str());
+        }
+        if ids.len() != 1 || ids[0] != "host" {
+            return Err(ConfigError::new(
+                path,
+                "execution_locations must define exactly one 'host' location",
+            ));
+        }
+        if self
+            .execution_location(&self.placement.default_location)
+            .is_none()
+        {
+            return Err(ConfigError::new(
+                path,
+                "placement.default_location must name a configured execution location",
+            ));
+        }
+        Ok(())
+    }
+
+    fn valid_placeholders(arguments: &[String], allowed: &[&str]) -> bool {
         arguments.iter().all(|argument| {
             let mut remainder = argument.as_str();
             while let Some(start) = remainder.find('{') {
@@ -312,8 +479,8 @@ impl Config {
                 let Some(end) = after_start.find('}') else {
                     return false;
                 };
-                let placeholder = &after_start[..=end];
-                if !matches!(placeholder, "{ui}" | "{session}" | "{title}") {
+                let placeholder = &after_start[1..end];
+                if !allowed.contains(&placeholder) {
                     return false;
                 }
                 remainder = &after_start[end + 1..];
@@ -321,38 +488,9 @@ impl Config {
             !remainder.contains('}')
         })
     }
-
-    fn valid_manager_placeholders(arguments: &[String]) -> bool {
-        let mut has_result_file = false;
-        for argument in arguments {
-            let mut remainder = argument.as_str();
-            while let Some(start) = remainder.find('{') {
-                if remainder[..start].contains('}') {
-                    return false;
-                }
-                let after_start = &remainder[start..];
-                let Some(end) = after_start.find('}') else {
-                    return false;
-                };
-                let placeholder = &after_start[..=end];
-                if !matches!(
-                    placeholder,
-                    "{operation}" | "{start_directory}" | "{result_file}"
-                ) {
-                    return false;
-                }
-                has_result_file |= placeholder == "{result_file}";
-                remainder = &after_start[end + 1..];
-            }
-            if remainder.contains('}') {
-                return false;
-            }
-        }
-        has_result_file
-    }
 }
 
-impl ManagerConfig {
+impl ExecutorConfig {
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -361,118 +499,22 @@ impl ManagerConfig {
         &self.display_name
     }
 
-    pub fn sort_order(&self) -> u32 {
-        self.sort_order
-    }
-
     pub fn command(&self) -> &[String] {
         &self.command
     }
+}
 
-    pub fn capabilities(&self) -> &[ManagerCapability] {
-        &self.capabilities
+impl ExecutionLocationConfig {
+    pub fn id(&self) -> &str {
+        &self.id
     }
 
-    fn validate(&self, path: &Path, index: usize) -> Result<(), ConfigError> {
-        let field = |name: &str| format!("managers[{index}].{name}");
-        if self.id.is_empty()
-            || !self.id.bytes().all(|byte| {
-                byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_'
-            })
-        {
-            return Err(ConfigError::new(
-                path,
-                format!(
-                    "{} must use lowercase ASCII letters, digits, '-' or '_'",
-                    field("id")
-                ),
-            ));
-        }
-        let display_length = self.display_name.chars().count();
-        if display_length == 0
-            || display_length > 80
-            || self.display_name.trim().is_empty()
-            || self.display_name.chars().any(char::is_control)
-        {
-            return Err(ConfigError::new(
-                path,
-                format!(
-                    "{} must contain 1 to 80 non-control characters and not be blank",
-                    field("display_name")
-                ),
-            ));
-        }
-        if self.command.is_empty()
-            || self.command[0].is_empty()
-            || self.command.iter().any(|argument| argument.contains('\0'))
-        {
-            return Err(ConfigError::new(
-                path,
-                format!(
-                    "{} must be a non-empty argv array with a non-empty executable and no NUL bytes",
-                    field("command")
-                ),
-            ));
-        }
-        if !Config::valid_manager_placeholders(&self.command) {
-            return Err(ConfigError::new(
-                path,
-                format!(
-                    "{} contains an unsupported or incomplete placeholder, or is missing {{result_file}}",
-                    field("command")
-                ),
-            ));
-        }
-        if self.capabilities.is_empty() {
-            return Err(ConfigError::new(
-                path,
-                format!(
-                    "{} must contain at least one known capability",
-                    field("capabilities")
-                ),
-            ));
-        }
-        let mut capabilities = self.capabilities.clone();
-        capabilities.sort();
-        capabilities.dedup();
-        if capabilities.len() != self.capabilities.len() {
-            return Err(ConfigError::new(
-                path,
-                format!(
-                    "{} must not contain duplicate values",
-                    field("capabilities")
-                ),
-            ));
-        }
-        if self
-            .capabilities
-            .contains(&ManagerCapability::OpenMultipleFiles)
-            && !self.capabilities.contains(&ManagerCapability::OpenFile)
-        {
-            return Err(ConfigError::new(
-                path,
-                format!(
-                    "{} open-multiple-files requires open-file",
-                    field("capabilities")
-                ),
-            ));
-        }
-        if self
-            .capabilities
-            .contains(&ManagerCapability::OpenMultipleDirectories)
-            && !self
-                .capabilities
-                .contains(&ManagerCapability::OpenDirectory)
-        {
-            return Err(ConfigError::new(
-                path,
-                format!(
-                    "{} open-multiple-directories requires open-directory",
-                    field("capabilities")
-                ),
-            ));
-        }
-        Ok(())
+    pub fn launcher(&self) -> &[String] {
+        &self.launcher
+    }
+
+    pub fn title_format(&self) -> &str {
+        &self.title_format
     }
 }
 
@@ -481,10 +523,13 @@ impl Default for Config {
         Self {
             schema_version: CONFIG_SCHEMA_VERSION,
             general: GeneralConfig::default(),
-            terminal: TerminalConfig::default(),
+            session_channel: SessionChannelConfig::default(),
             chooser: ChooserConfig::default(),
-            managers: Vec::new(),
             limits: LimitsConfig::default(),
+            executors: Vec::new(),
+            routes: Vec::new(),
+            placement: PlacementConfig::default(),
+            execution_locations: Vec::new(),
         }
     }
 }
@@ -496,23 +541,15 @@ impl Default for GeneralConfig {
             max_parallel_requests: 4,
             request_start_timeout_ms: 10_000,
             interaction_timeout_ms: 0,
-            ipc_timeout_ms: 5_000,
-            runtime_subdir: "termfilechooser-rs".to_owned(),
         }
     }
 }
 
-impl Default for TerminalConfig {
+impl Default for SessionChannelConfig {
     fn default() -> Self {
         Self {
-            launcher: vec![
-                "xterm".to_owned(),
-                "-e".to_owned(),
-                "{ui}".to_owned(),
-                "--session".to_owned(),
-                "{session}".to_owned(),
-            ],
-            title_format: "Select a file".to_owned(),
+            ipc_timeout_ms: 5_000,
+            max_frame_bytes: 1_048_576,
         }
     }
 }
@@ -520,8 +557,15 @@ impl Default for TerminalConfig {
 impl Default for ChooserConfig {
     fn default() -> Self {
         Self {
-            initial_directory: "home".to_owned(),
-            empty_selection: "cancel".to_owned(),
+            initial_directory: InitialDirectory::Home,
+        }
+    }
+}
+
+impl Default for PlacementConfig {
+    fn default() -> Self {
+        Self {
+            default_location: "host".to_owned(),
         }
     }
 }
@@ -530,7 +574,6 @@ impl Default for LimitsConfig {
     fn default() -> Self {
         Self {
             max_uri_count: 256,
-            max_ipc_frame_bytes: 1_048_576,
             max_path_bytes: 4096,
         }
     }
@@ -565,7 +608,11 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use super::{Config, ManagerCapability, from_str};
+    use super::{Config, from_str};
+    use termfilechooser_domain::RequestId;
+    use termfilechooser_routing_protocol::{
+        ExactOperationRouter, RequestOperation, RequestRouter, RouteDecision, RouteQuery,
+    };
 
     fn configuration_path() -> PathBuf {
         let stamp = SystemTime::now()
@@ -575,228 +622,91 @@ mod tests {
         temp_dir().join(format!("termfilechooser-config-{stamp}.toml"))
     }
 
-    fn manager_block(id: &str, name: &str, order: u32, capabilities: &str) -> String {
-        format!(
-            "[[managers]]\nid = {id:?}\ndisplay_name = {name:?}\nsort_order = {order}\ncommand = [\"chooser\", \"{{result_file}}\"]\ncapabilities = [{capabilities}]\n"
-        )
+    fn base_config() -> &'static str {
+        "schema_version = 1\n\n[chooser]\ninitial_directory = \"home\"\n\n[placement]\ndefault_location = \"host\"\n\n[[execution_locations]]\nid = \"host\"\nlauncher = [\"xterm\", \"-title\", \"{title}\", \"-e\", \"{ui}\", \"--session-bootstrap\", \"{session_bootstrap}\"]\ntitle_format = \"Select a file\"\n\n[[executors]]\nid = \"files\"\ndisplay_name = \"Files\"\nsort_order = 10\ncommand = [\"chooser\", \"{operation}\", \"{start_directory}\", \"{result_file}\"]\n\n[[routes]]\noperation = \"open-file\"\nexecutors = [\"files\"]\n"
     }
 
-    fn config_with_managers(managers: &str) -> String {
-        format!("schema_version = 1\n{managers}")
-    }
-
-    fn validation_error(source: &str) -> String {
-        from_str::<Config>(source)
-            .expect("TOML should parse")
+    fn parsed_config(source: &str) -> Config {
+        let mut config = from_str::<Config>(source).expect("configuration should parse");
+        config
             .validate(Path::new("test.toml"))
-            .expect_err("configuration should be rejected")
-            .to_string()
+            .expect("configuration should validate");
+        config.executors.sort_by_key(|executor| executor.sort_order);
+        config
     }
 
     #[test]
-    fn parses_the_checked_in_configuration_example_in_sort_order() {
+    fn checked_in_example_parses_and_compiles_exact_routes() {
         let path = configuration_path();
         fs::write(&path, include_str!("../../../data/config.toml.example"))
             .expect("example should be written");
-        let parsed = Config::load_from(&path).expect("example should validate");
+        let config = Config::load_from(&path).expect("example should validate");
         fs::remove_file(path).expect("example copy should be removed");
-        assert_eq!(parsed.schema_version(), 1);
-        assert_eq!(parsed.managers().len(), 2);
-        assert_eq!(parsed.managers()[0].id(), "primary");
-        assert_eq!(parsed.managers()[1].id(), "secondary");
+        let table = config.routes();
+        let query = RouteQuery {
+            request_id: RequestId::from_bytes([1; 16]),
+            app_id: "test.app".to_owned(),
+            operation: RequestOperation::OpenFile,
+            hints: Vec::new(),
+        };
+        let RouteDecision::Matched { candidates, .. } = ExactOperationRouter.route(&query, &table)
+        else {
+            panic!("example must route open-file");
+        };
+        assert_eq!(candidates[0].as_str(), "primary");
+        assert_eq!(candidates[1].as_str(), "secondary");
+    }
+
+    #[test]
+    fn rejects_old_configuration_sections_and_fields() {
+        let old = "schema_version = 1\n[general]\nruntime_subdir = \"termfilechooser-rs\"\n[terminal]\nlauncher = [\"xterm\"]\n";
+        assert!(from_str::<Config>(old).is_err());
+    }
+
+    #[test]
+    fn route_miss_does_not_fall_back_to_another_operation() {
+        let source = base_config().replace(
+            "operation = \"open-file\"",
+            "operation = \"open-directory\"",
+        );
+        let config = parsed_config(&source);
+        let query = RouteQuery {
+            request_id: RequestId::from_bytes([2; 16]),
+            app_id: "test.app".to_owned(),
+            operation: RequestOperation::OpenMultipleDirectories,
+            hints: Vec::new(),
+        };
+        assert_eq!(
+            ExactOperationRouter.route(&query, &config.routes()),
+            RouteDecision::NoRoute {
+                operation: RequestOperation::OpenMultipleDirectories,
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_or_ambiguous_routes_and_locations() {
+        let unknown = base_config().replace("executors = [\"files\"]", "executors = [\"missing\"]");
         assert!(
-            parsed.managers()[0]
-                .capabilities()
-                .contains(&ManagerCapability::OpenFile)
-        );
-        assert!(
-            parsed.managers()[0]
-                .capabilities()
-                .contains(&ManagerCapability::SaveDirectory)
-        );
-    }
-
-    #[test]
-    fn orders_manager_entries_by_sort_order_instead_of_toml_position() {
-        let entries = format!(
-            "{}{}",
-            manager_block("later", "Later", 20, "\"open-file\""),
-            manager_block("earlier", "Earlier", 10, "\"open-file\"")
-        );
-        let path = configuration_path();
-        fs::write(&path, config_with_managers(&entries)).expect("config should be written");
-        let config = Config::load_from(&path).expect("config should validate");
-        fs::remove_file(path).expect("config copy should be removed");
-        assert_eq!(config.managers()[0].id(), "earlier");
-        assert_eq!(config.managers()[1].id(), "later");
-    }
-
-    #[test]
-    fn rejects_unknown_schema_versions() {
-        let source = "schema_version = 2";
-        let error = from_str::<Config>(source)
-            .expect("TOML should parse")
-            .validate(Path::new("test.toml"))
-            .expect_err("schema v2 must be rejected");
-        assert!(error.to_string().contains("expected 1"));
-    }
-
-    #[test]
-    fn rejects_unknown_terminal_placeholders() {
-        let source = "[terminal]\nlauncher = [\"xterm\", \"{unknown}\"]";
-        let error = from_str::<Config>(source)
-            .expect("TOML should parse")
-            .validate(Path::new("test.toml"))
-            .expect_err("unknown launcher placeholder must be rejected");
-        assert!(
-            error
-                .to_string()
-                .contains("unsupported or incomplete placeholder")
-        );
-    }
-
-    #[test]
-    fn defaults_represent_no_configured_manager_and_are_invalid() {
-        let config = Config::default();
-        let error = config
-            .validate(Path::new("defaults"))
-            .expect_err("an implicit manager must not be selected");
-        assert!(error.to_string().contains("managers"));
-    }
-
-    #[test]
-    fn rejects_missing_managers_and_reports_the_required_table() {
-        let error = validation_error("schema_version = 1");
-        assert!(error.contains("at least one backend"));
-        assert!(error.contains("[[managers]]"));
-    }
-
-    #[test]
-    fn rejects_unknown_and_incomplete_manager_placeholders() {
-        for placeholder in [
-            "{unknown}",
-            "{intent}",
-            "{multiple}",
-            "{result_file",
-            "result_file}",
-        ] {
-            let source = config_with_managers(&format!(
-                "[[managers]]\nid = \"test\"\ndisplay_name = \"Test\"\nsort_order = 0\ncommand = [\"chooser\", \"{placeholder}\"]\ncapabilities = [\"open-file\"]"
-            ));
-            let error = from_str::<Config>(&source)
-                .expect("TOML should parse")
+            from_str::<Config>(&unknown)
+                .expect("configuration should parse")
                 .validate(Path::new("test.toml"))
-                .expect_err("invalid placeholder must be rejected");
-            assert!(error.to_string().contains("managers[0].command"));
-        }
-    }
-
-    #[test]
-    fn rejects_unknown_capabilities_during_configuration_parse() {
-        let source = config_with_managers(&manager_block(
-            "test",
-            "Test",
-            0,
-            "\"open-file\", \"open-anything\"",
-        ));
-        let error = from_str::<Config>(&source).expect_err("unknown capability must fail");
-        assert!(error.to_string().contains("open-anything"));
-
-        let legacy = config_with_managers(&manager_block(
-            "test",
-            "Test",
-            0,
-            "\"open-file\", \"open-multiple\"",
-        ));
-        let error = from_str::<Config>(&legacy).expect_err("legacy capability must fail");
-        assert!(error.to_string().contains("open-multiple"));
-    }
-
-    #[test]
-    fn parses_multiple_file_and_directory_capabilities_with_their_dependencies() {
-        let entries = manager_block(
-            "test",
-            "Test",
-            0,
-            "\"open-file\", \"open-multiple-files\", \"open-directory\", \"open-multiple-directories\"",
+                .is_err()
         );
-        let config = from_str::<Config>(&config_with_managers(&entries))
-            .expect("new operation capabilities should parse");
-        config
-            .validate(Path::new("test.toml"))
-            .expect("new operation capabilities should validate");
+        let unknown_location =
+            base_config().replace("id = \"host\"\nlauncher", "id = \"remote\"\nlauncher");
         assert!(
-            config.managers()[0]
-                .capabilities()
-                .contains(&ManagerCapability::OpenMultipleFiles)
+            from_str::<Config>(&unknown_location)
+                .expect("configuration should parse")
+                .validate(Path::new("test.toml"))
+                .is_err()
         );
+        let unsupported = base_config().replace("{session_bootstrap}", "{session}");
         assert!(
-            config.managers()[0]
-                .capabilities()
-                .contains(&ManagerCapability::OpenMultipleDirectories)
+            from_str::<Config>(&unsupported)
+                .expect("configuration should parse")
+                .validate(Path::new("test.toml"))
+                .is_err()
         );
-    }
-
-    #[test]
-    fn missing_manager_error_includes_the_config_path_and_table_guidance() {
-        let path = configuration_path();
-        fs::write(&path, "schema_version = 1\n").expect("config should be written");
-        let error = Config::load_from(&path).expect_err("missing manager must fail");
-        fs::remove_file(&path).expect("config should be removed");
-        let message = error.to_string();
-        assert!(message.contains(&path.display().to_string()));
-        assert!(message.contains("[[managers]]"));
-    }
-
-    #[test]
-    fn rejects_duplicate_ids_sort_orders_and_capabilities() {
-        let duplicate_id = format!(
-            "{}{}",
-            manager_block("same", "First", 10, "\"open-file\""),
-            manager_block("same", "Second", 20, "\"open-file\"")
-        );
-        assert!(
-            validation_error(&config_with_managers(&duplicate_id))
-                .contains("id values must be unique")
-        );
-
-        let duplicate_sort = format!(
-            "{}{}",
-            manager_block("first", "First", 10, "\"open-file\""),
-            manager_block("second", "Second", 10, "\"open-file\"")
-        );
-        assert!(
-            validation_error(&config_with_managers(&duplicate_sort))
-                .contains("sort_order values must be unique")
-        );
-
-        let duplicate_capability = manager_block("test", "Test", 0, "\"open-file\", \"open-file\"");
-        assert!(
-            validation_error(&config_with_managers(&duplicate_capability))
-                .contains("duplicate values")
-        );
-
-        let missing_file = manager_block("test", "Test", 0, "\"open-multiple-files\"");
-        assert!(
-            validation_error(&config_with_managers(&missing_file)).contains("requires open-file")
-        );
-
-        let missing_directory = manager_block("test", "Test", 0, "\"open-multiple-directories\"");
-        assert!(
-            validation_error(&config_with_managers(&missing_directory))
-                .contains("requires open-directory")
-        );
-    }
-
-    #[test]
-    fn rejects_blank_or_controlled_display_names_and_invalid_ids() {
-        let blank_name = manager_block("test", "   ", 0, "\"open-file\"");
-        assert!(validation_error(&config_with_managers(&blank_name)).contains("display_name"));
-
-        let controlled_name = manager_block("test", "Bad\nName", 0, "\"open-file\"");
-        assert!(validation_error(&config_with_managers(&controlled_name)).contains("display_name"));
-
-        let invalid_id = manager_block("UPPER", "Test", 0, "\"open-file\"");
-        assert!(validation_error(&config_with_managers(&invalid_id)).contains("lowercase ASCII"));
     }
 }

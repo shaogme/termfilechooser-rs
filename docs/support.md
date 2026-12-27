@@ -16,10 +16,10 @@ for portal setup.
 
 ## How a manager is started
 
-For each portal request, the helper filters the configured `[[managers]]`
-entries by capability. If one entry matches, its command runs directly. If
-several match, the helper shows a numbered menu in the terminal. The choice
-is made for that request only.
+The daemon route table selects exact executor IDs before opening a session.
+If one executor is routed, its command runs directly. If several are routed,
+the helper shows a numbered menu in the terminal. The choice is made for
+that request only.
 
 The helper starts the configured command directly as an argument vector. It
 does not start a shell. The manager command runs with the request's start
@@ -40,37 +40,37 @@ wildcards in `command` to be interpreted. Use a wrapper executable when shell
 logic or manager-specific argument handling is needed. The wrapper's path
 should be explicit, and the file must be executable.
 
-The start directory is the parent directory of the portal's requested current
-file when that parent exists, then the requested current folder when it exists
-as a directory. Otherwise the helper uses `$HOME` when
-`chooser.initial_directory = "home"`, then falls back to the process working
-directory.
+The daemon resolves the start directory. It uses the parent directory of the
+portal's requested current file when that parent exists, then the requested
+current folder when it exists as a directory. Otherwise it uses the startup
+snapshot of `$HOME` when `chooser.initial_directory = "home"`, then the
+daemon's working directory.
 
-## Requests and capabilities
+## Requests and routes
 
-Declare only the request types that the wrapper can handle. An incompatible
-manager is skipped before the user is offered a choice.
+Add an explicit `[[routes]]` entry for each operation an executor can handle.
+The route miss is an error; the daemon does not fall back to a related
+operation.
 
-| Portal request | Manager arguments | Required capability | Wrapper must return |
-| --- | --- | --- | --- |
-| Open one file | `open-file` | `open-file` | One existing regular file. |
-| Open multiple files | `open-multiple-files` | `open-multiple-files` | One or more existing regular files. |
-| Open a directory | `open-directory` | `open-directory` | One existing directory. |
-| Open multiple directories | `open-multiple-directories` | `open-multiple-directories` | One or more existing directories. |
-| Save a file | `save-directory` | `save-directory` | One existing directory. The helper then asks for a file name and, if needed, confirms replacement. |
+| Portal request | Route operation | Wrapper must return |
+| --- | --- | --- |
+| Open one file | `open-file` | One existing regular file. |
+| Open multiple files | `open-multiple-files` | One or more existing regular files. |
+| Open a directory | `open-directory` | One existing directory. |
+| Open multiple directories | `open-multiple-directories` | One or more existing directories. |
+| Save a file | `save-directory` | One existing directory. The helper then asks for a file name and, if needed, confirms replacement. |
 
-`open-multiple-files` must be declared together with `open-file`, and
-`open-multiple-directories` must be declared together with `open-directory`.
-Matching is exact: a manager that supports one directory does not qualify for
-multiple-directory selection. For a save request, the manager selects the
-destination directory only; the helper builds the target path and the backend
-does not create or write the file.
+Matching is exact: a route for one directory does not qualify for
+multiple-directory selection. The daemon orders executor candidates by
+`sort_order`. For a save request, the executor selects the destination
+directory only; the helper builds the target path and the backend does not
+create or write the file.
 
-The `writable` option on an `OpenFile` request does not add a manager
-capability or change the operation passed to the wrapper. The backend success
-response includes the requested value, while the `nul-paths-v1` selection
-format stays the same. This value does not change filesystem permissions or
-cause the helper to modify the selected file.
+The `writable` option on an `OpenFile` request does not change the route or
+operation passed to the wrapper. The backend success response includes the
+requested value, while the `nul-paths-v1` selection format stays the same.
+This value does not change filesystem permissions or cause the helper to
+modify the selected file.
 
 ## The `nul-paths-v1` result contract
 
@@ -122,7 +122,7 @@ It supports single and multiple file opens. Its corresponding manager entry
 can be configured as:
 
 ```toml
-[[managers]]
+[[executors]]
 id = "yazi"
 display_name = "Yazi"
 sort_order = 10
@@ -132,12 +132,19 @@ command = [
   "{start_directory}",
   "{result_file}",
 ]
-capabilities = ["open-file", "open-multiple-files"]
+
+[[routes]]
+operation = "open-file"
+executors = ["yazi"]
+
+[[routes]]
+operation = "open-multiple-files"
+executors = ["yazi"]
 ```
 
 The wrapper maps `open-file` and `open-multiple-files` to Yazi's chooser-file
 mode, then converts the native chooser file to the NUL format. The repository
-acceptance adapter does not declare directory capabilities. Add
+acceptance adapter has no directory routes. Add
 `open-directory` or `open-multiple-directories` only if your installed Yazi
 version or an additional wrapper can return the matching number and kind of
 directories.
@@ -162,7 +169,7 @@ ranger --clean --choosedir="$native_file" -- "$start_directory"
 An example configuration is:
 
 ```toml
-[[managers]]
+[[executors]]
 id = "ranger"
 display_name = "ranger"
 sort_order = 20
@@ -172,12 +179,27 @@ command = [
   "{start_directory}",
   "{result_file}",
 ]
-capabilities = ["open-file", "open-multiple-files", "open-directory", "save-directory"]
+
+[[routes]]
+operation = "open-file"
+executors = ["ranger"]
+
+[[routes]]
+operation = "open-multiple-files"
+executors = ["ranger"]
+
+[[routes]]
+operation = "open-directory"
+executors = ["ranger"]
+
+[[routes]]
+operation = "save-directory"
+executors = ["ranger"]
 ```
 
-If both example entries are installed, an ordinary file-open request matches
-both and displays the manager menu. Directory-open and save requests match
-ranger alone, so it starts without that menu.
+If both example entries are installed, put both IDs in the `open-file` and
+`open-multiple-files` routes to display the manager menu. Directory-open and
+save routes can name ranger alone, so it starts without that menu.
 
 For `save-directory`, ranger chooses a directory. After ranger exits, the
 helper prompts for the output file name and asks before replacing an existing
@@ -215,12 +237,15 @@ rule; document that limitation if no lossless output mode exists.
 The command entry can then be added to `config.toml`:
 
 ```toml
-[[managers]]
+[[executors]]
 id = "my-manager"
 display_name = "My manager"
 sort_order = 30
 command = ["/home/alice/.local/bin/my-manager-portal", "{operation}", "{start_directory}", "{result_file}"]
-capabilities = ["open-file"]
+
+[[routes]]
+operation = "open-file"
+executors = ["my-manager"]
 ```
 
 Use a unique lowercase ID containing only ASCII letters, digits, `-`, and
@@ -231,8 +256,9 @@ manager menu. A command must include `{result_file}` at least once.
 
 The manager-specific scripts in [`scripts/manager-vm`](../scripts/manager-vm)
 are used by the repository's NixOS acceptance test. The Yazi and ranger
-scripts show the native CLI mapping and result conversion. Ranger declares
-single-directory support but does not declare multiple-directory support. A
+scripts show the native CLI mapping and result conversion. The acceptance
+route table includes ranger for single-directory requests but excludes it
+from multiple-directory requests. A
 separate deterministic fixture tests multiple-directory selection. These
 scripts depend on the test environment to provide `TFC_VM_CONVERTER` and
 related variables, so they are acceptance fixtures rather than installed,
@@ -245,8 +271,8 @@ The NixOS acceptance setup wires both managers through those adapters in
 [`manager-vm-test.nix`](../nix/manager-vm-test.nix). It exercises Yazi file
 selection and ranger file, multiple-file, directory, and save-directory
 requests. A deterministic helper returns two existing directories for an
-`open-multiple-directories` portal request, and ranger is filtered from that
-request. Its newline-path check is deliberately a rejection: the native
+`open-multiple-directories` portal request, and that route names only the
+dedicated fixture. Its newline-path check is deliberately a rejection: the native
 newline-separated output cannot unambiguously carry such a path.
 
 After installing your wrapper and editing the configuration, validate the
@@ -257,8 +283,8 @@ termfilechooser-daemon --check-config \
   "$HOME/.config/termfilechooser-rs/config.toml"
 ```
 
-Then try each capability you declared from an application that uses the
+Then try each operation you routed from an application that uses the
 portal. Include paths with spaces and shell metacharacters. If the manager's
 native format is line-based, test its newline-path behavior and document that
-limitation unless it has an escaping rule. For capability definitions,
-defaults, and all limits, see [Configuration](config.md).
+limitation unless it has an escaping rule. For route definitions, defaults,
+and all limits, see [Configuration](config.md).

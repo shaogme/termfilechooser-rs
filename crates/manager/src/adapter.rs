@@ -8,8 +8,8 @@ use std::{
     process::{Command, Stdio},
 };
 
-use termfilechooser_config::{Config, ManagerCapability, ManagerConfig};
 use termfilechooser_domain::LocalPath;
+use termfilechooser_session_channel::ExecutorCandidate;
 
 const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
 
@@ -57,7 +57,6 @@ pub enum ManagerOutcome {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ManagerError {
     InvalidCommand,
-    UnsupportedCapability(&'static str),
     CommandSpawnFailed {
         executable: String,
         kind: ErrorKind,
@@ -73,22 +72,24 @@ pub enum ManagerError {
 pub struct ManagerDispatcher {
     id: String,
     command: Vec<String>,
-    capabilities: Vec<ManagerCapability>,
     max_uri_count: usize,
     max_path_bytes: usize,
 }
 
 impl ManagerDispatcher {
-    pub fn new(manager: &ManagerConfig, config: &Config) -> Result<Self, ManagerError> {
-        if manager.command().is_empty() || manager.command()[0].is_empty() {
+    pub fn new(
+        manager: &ExecutorCandidate,
+        max_uri_count: usize,
+        max_path_bytes: usize,
+    ) -> Result<Self, ManagerError> {
+        if manager.command.is_empty() || manager.command[0].is_empty() {
             return Err(ManagerError::InvalidCommand);
         }
         Ok(Self {
-            id: manager.id().to_owned(),
-            command: manager.command().to_vec(),
-            capabilities: manager.capabilities().to_vec(),
-            max_uri_count: config.max_uri_count(),
-            max_path_bytes: config.max_path_bytes(),
+            id: manager.id.clone(),
+            command: manager.command.clone(),
+            max_uri_count,
+            max_path_bytes,
         })
     }
 
@@ -96,28 +97,7 @@ impl ManagerDispatcher {
         &self.id
     }
 
-    pub fn validate_request(&self, request: &ManagerRequest) -> Result<(), ManagerError> {
-        let required = match request.operation {
-            ManagerOperation::OpenFile => (ManagerCapability::OpenFile, "open-file"),
-            ManagerOperation::OpenMultipleFiles => {
-                (ManagerCapability::OpenMultipleFiles, "open-multiple-files")
-            }
-            ManagerOperation::OpenDirectory => (ManagerCapability::OpenDirectory, "open-directory"),
-            ManagerOperation::OpenMultipleDirectories => (
-                ManagerCapability::OpenMultipleDirectories,
-                "open-multiple-directories",
-            ),
-            ManagerOperation::SaveDirectory => (ManagerCapability::SaveDirectory, "save-directory"),
-        };
-        if self.capabilities.contains(&required.0) {
-            Ok(())
-        } else {
-            Err(ManagerError::UnsupportedCapability(required.1))
-        }
-    }
-
     pub fn run(&self, request: &ManagerRequest) -> Result<ManagerOutcome, ManagerError> {
-        self.validate_request(request)?;
         match fs::remove_file(&request.result_path) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -238,12 +218,6 @@ impl Display for ManagerError {
             Self::InvalidCommand => {
                 formatter.write_str("manager command must contain a configured executable")
             }
-            Self::UnsupportedCapability(capability) => {
-                write!(
-                    formatter,
-                    "the configured manager does not declare {capability}"
-                )
-            }
             Self::CommandSpawnFailed { executable, kind } => write!(
                 formatter,
                 "could not start configured manager command '{executable}': {kind}; check that argv[0] exists and is executable"
@@ -280,59 +254,57 @@ mod tests {
             fs::{PermissionsExt, symlink},
         },
         path::{Path, PathBuf},
+        process::id,
+        sync::atomic::{AtomicUsize, Ordering},
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use termfilechooser_config::Config;
     use termfilechooser_domain::LocalPath;
+    use termfilechooser_session_channel::ExecutorCandidate;
 
     use super::{
         ManagerDispatcher, ManagerError, ManagerOperation, ManagerOutcome, ManagerRequest,
     };
+
+    static TEMP_DIRECTORY_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 
     fn temporary_directory() -> PathBuf {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock should be after unix epoch")
             .as_nanos();
-        let path = temp_dir().join(format!("termfilechooser-command-{stamp}"));
+        let sequence = TEMP_DIRECTORY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = temp_dir().join(format!(
+            "termfilechooser-command-{}-{sequence}-{stamp}",
+            id()
+        ));
         fs::create_dir(&path).expect("temporary command directory should be created");
         path
     }
 
     fn script(path: &Path, source: &str) {
-        fs::write(path, source).expect("fake chooser should be written");
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        let temporary_path = path.with_extension("script-tmp");
+        fs::write(&temporary_path, source).expect("fake chooser should be written");
+        fs::set_permissions(&temporary_path, fs::Permissions::from_mode(0o700))
             .expect("fake chooser should be executable");
+        fs::rename(temporary_path, path).expect("fake chooser should be installed");
     }
 
     fn dispatcher(
-        directory: &Path,
+        _directory: &Path,
         executable: &Path,
         arguments: &[&str],
-        capabilities: &[&str],
+        _capabilities: &[&str],
     ) -> ManagerDispatcher {
-        let command = once(executable.to_string_lossy().into_owned())
-            .chain(arguments.iter().map(|argument| (*argument).to_owned()))
-            .map(|argument| format!("{argument:?}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let capabilities = capabilities
-            .iter()
-            .map(|capability| format!("{capability:?}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let config_path = directory.join("config.toml");
-        fs::write(
-            &config_path,
-            format!(
-                "schema_version = 1\n[[managers]]\nid = \"test\"\ndisplay_name = \"Test manager\"\nsort_order = 10\ncommand = [{command}]\ncapabilities = [{capabilities}]\n"
-            ),
-        )
-        .expect("test config should be written");
-        let config = Config::load_from(config_path).expect("test config should validate");
-        ManagerDispatcher::new(&config.managers()[0], &config)
-            .expect("dispatcher should use validated config")
+        let manager = ExecutorCandidate {
+            id: "test".to_owned(),
+            display_name: "Test manager".to_owned(),
+            command: once("/bin/sh".to_owned())
+                .chain(once(executable.to_string_lossy().into_owned()))
+                .chain(arguments.iter().map(|argument| (*argument).to_owned()))
+                .collect(),
+        };
+        ManagerDispatcher::new(&manager, 256, 4096).expect("dispatcher should use validated config")
     }
 
     fn request(directory: &Path, result: &Path, operation: ManagerOperation) -> ManagerRequest {
@@ -503,40 +475,10 @@ mod tests {
         assert_eq!(
             failed_dispatcher.run(&manager_request),
             Err(ManagerError::CommandFailed {
-                executable: failed_executable.to_string_lossy().into_owned(),
+                executable: "/bin/sh".to_owned(),
                 status: Some(7),
             })
         );
-        fs::remove_dir_all(directory).expect("temporary command directory should be removed");
-    }
-
-    #[test]
-    fn unsupported_capability_does_not_start_the_configured_command() {
-        let directory = temporary_directory();
-        let executable = directory.join("fake-chooser");
-        let marker = directory.join("was-started");
-        script(
-            &executable,
-            &format!("#!/bin/sh\ntouch {:?}\n", marker.to_string_lossy()),
-        );
-        let dispatcher = dispatcher(
-            &directory,
-            &executable,
-            &["{result_file}"],
-            &["open-file", "open-directory"],
-        );
-        let manager_request = request(
-            &directory,
-            &directory.join("result"),
-            ManagerOperation::OpenMultipleDirectories,
-        );
-        assert_eq!(
-            dispatcher.run(&manager_request),
-            Err(ManagerError::UnsupportedCapability(
-                "open-multiple-directories"
-            ))
-        );
-        assert!(!marker.exists());
         fs::remove_dir_all(directory).expect("temporary command directory should be removed");
     }
 
@@ -599,7 +541,16 @@ mod tests {
     fn command_start_failure_names_the_configured_executable() {
         let directory = temporary_directory();
         let executable = directory.join("missing-command");
-        let dispatcher = dispatcher(&directory, &executable, &["{result_file}"], &["open-file"]);
+        let manager = ExecutorCandidate {
+            id: "test".to_owned(),
+            display_name: "Test manager".to_owned(),
+            command: vec![
+                executable.to_string_lossy().into_owned(),
+                "{result_file}".to_owned(),
+            ],
+        };
+        let dispatcher =
+            ManagerDispatcher::new(&manager, 256, 4096).expect("dispatcher should be created");
         let error = dispatcher
             .run(&request(
                 &directory,

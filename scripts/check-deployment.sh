@@ -30,16 +30,29 @@ trap 'rm -rf "$temporary_root"' EXIT
 prefix="$temporary_root/prefix"
 config_home="$temporary_root/config"
 config_directory="$config_home/termfilechooser-rs"
+runtime_directory="$temporary_root/runtime"
 mkdir -p "$config_directory"
+mkdir -m 700 "$runtime_directory"
 cat > "$config_directory/config.toml" <<'CONFIG'
 schema_version = 1
 
-[[managers]]
+[placement]
+default_location = "host"
+
+[[execution_locations]]
+id = "host"
+launcher = ["xterm", "-e", "{ui}", "--session-bootstrap", "{session_bootstrap}"]
+title_format = "Select a file"
+
+[[executors]]
 id = "deployment-probe"
 display_name = "Deployment probe"
 sort_order = 10
 command = ["deployment-probe-chooser", "{result_file}"]
-capabilities = ["open-file"]
+
+[[routes]]
+operation = "open-file"
+executors = ["deployment-probe"]
 CONFIG
 
 cd "$repo_root"
@@ -72,6 +85,7 @@ if [[ -n "${TERMFILECHOOSER_DBUS_SESSION_CONFIG:-}" ]]; then
 fi
 
 XDG_CONFIG_HOME="$config_home" \
+    XDG_RUNTIME_DIR="$runtime_directory" \
     XDG_DATA_DIRS="$prefix/share${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}" \
     dbus-run-session "${dbus_options[@]}" -- \
         "$repo_root/scripts/dbus-activation-probe.sh" \

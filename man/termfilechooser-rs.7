@@ -8,16 +8,16 @@ Applications continue to call
 .BR org.freedesktop.portal.FileChooser ;
 the portal daemon selects this implementation for OpenFile and SaveFile.
 .PP
-The backend descriptor ID is
-.BR termfilechooser-rs .
-Its private session bus name is
-.BR org.freedesktop.impl.portal.desktop.termfilechooser_rs .
-These names allow it to coexist with a separately installed chooser backend.
+The daemon decodes and validates requests, routes them to configured executor
+IDs, and launches a helper through an execution location. The helper runs a
+configured manager command and returns selected paths. The backend validates
+those paths again before constructing the portal response.
 .SH INSTALLATION
 Install the daemon, UI helper, portal descriptor, and D-Bus activation service
 under the same prefix. The service file contains the install prefix's absolute
 daemon path. Nix packages install both executables and their portal metadata
-in the package output.
+in the package output. The daemon and helper are built and deployed together;
+cross-version helper IPC is not supported.
 .SH PORTAL SELECTION
 Add the following entry to the existing
 .BR portals.conf (5)
@@ -31,67 +31,68 @@ org.freedesktop.impl.portal.FileChooser=termfilechooser-rs;gtk
 The names are tried from left to right. A desktop-specific
 .I <desktop>-portals.conf
 can override the generic
-.I portals.conf
-file. Restart the user's xdg-desktop-portal process after changing this
-selection.
+.BR portals.conf .
+Restart the user's xdg-desktop-portal process after changing this selection.
 .SH CONFIGURATION
 The user configuration file is
 .I $XDG_CONFIG_HOME/termfilechooser-rs/config.toml
 or
 .IR ~/.config/termfilechooser-rs/config.toml .
-See the installed
+The daemon reads and validates this file once at startup. The helper does not
+load a configuration file. See the installed
 .I config.toml.example
-for the schema. Configure the terminal and each manager command as argv
-arrays. Before selecting this backend, add at least one
-.B [[managers]]
-entry with a unique ID, display name, sort order, command, and capability
-list. There is no default manager. The configuration keeps
-.B schema_version = 1
-but replaces the earlier single-manager
-.B chooser.command
+for a complete configuration and
+.BR termfilechooser-daemon (1)
+for the config-check command.
+.PP
+The schema version remains
+.BR 1 ,
+but the current schema is incompatible with older files and rejects unknown
+fields. Configure exactly one
+.B [[execution_locations]]
+entry with ID
+.BR host ,
+one or more
+.B [[executors]]
+entries, and explicit
+.B [[routes]]
+entries. A route names an exact operation and executor IDs. The daemon sorts
+route candidates by executor sort_order. A sole candidate runs directly;
+multiple candidates are shown as display_name (id) in a numbered menu.
+.PP
+The host launcher is an argv array and accepts
+.BR {ui} ,
+.BR {session_bootstrap} ,
 and
-.B chooser.capabilities
-fields; old configurations are rejected and are not migrated automatically.
-.PP
-Managers with no capability for the request are skipped. A sole compatible
-manager runs directly; multiple compatible managers are shown as
-.IR display_name\ (id)
-in ascending sort order and require a numbered choice. Invalid choices are
-reprompted. Entering q or closing standard input cancels the portal request.
-The choice applies only to the current request.
-.PP
-OpenFile requests map to one of four operations: open-file,
-open-multiple-files, open-directory, and open-multiple-directories. The
-multiple-file operation requires both open-file and open-multiple-files; the
-multiple-directory operation requires both open-directory and
-open-multiple-directories. A single-directory manager is not selected as a
-fallback for a multiple-directory request. SaveFile maps to save-directory.
-The writable option on OpenFile does not add a manager capability or change
-the selected operation. The backend success response reports the requested
-writable boolean; the option does not change filesystem permissions or the
-NUL-delimited manager result format.
-.PP
-Each manager command receives one argv element per configured template entry.
-The placeholders are
+.BR {title} .
+The one-time credential is stored in a private bootstrap file and is not
+passed to the helper in argv or environment. Manager command placeholders are
 .BR {operation} ,
 .BR {start_directory} ,
 and
 .BR {result_file} .
-The wrapper receives OPERATION, START_DIRECTORY, and RESULT_FILE as its
-three positional arguments. The configuration schema remains version 1, but
-the old open-multiple capability, {intent}/{multiple} placeholders, and
-four-argument wrappers are not supported.
-The command runs in the start directory with stdin, stdout, and stderr
-inherited. It must write absolute Unix path bytes separated by NUL and ending
-in NUL to the private result file, then exit 0. Exit 1 means cancellation and
-requires an absent or empty result file. Other exit statuses fail the request.
-The result file is limited to 16 MiB; path length and path count are limited
-by the configured values.
-.PP
 No shell parsing, quoting, variable expansion, or glob expansion is applied.
-The project validates results and supports this generic command protocol; it
-does not provide or certify manager-specific wrappers. The installed
-file-manager support guide, support.md, gives a wrapper contract example.
+.PP
+OpenFile requests map to one exact operation: open-file,
+open-multiple-files, open-directory, or open-multiple-directories. A route
+for open-directory is not used as a fallback for open-multiple-directories.
+SaveFile maps to save-directory. OpenFile writable does not change its route.
+.PP
+The executor writes absolute Unix path bytes separated by NUL and ending in
+NUL to the result file. Exit status 0 means a non-empty valid selection; exit
+status 1 means cancellation and requires a missing or empty result file.
+Other exit statuses fail the request. The backend checks final paths and
+constructs file URIs; an executor or helper cannot supply Portal response
+fields directly.
+.SH SESSION CHANNEL
+The first transport is a private Unix stream socket under
+.IR $XDG_RUNTIME_DIR .
+The daemon verifies same-UID peer credentials. A per-session random one-time
+credential and endpoint are stored in a mode 0600 bootstrap file in a private
+session directory. The socket and directory are private. Length-prefixed CBOR
+frames carry Attach, ExecuteTask, and ExecutionResult messages with both a
+transport SessionId and a portal RequestId. The channel removes its resources
+when the request completes, fails, or is cancelled.
 .SH LIMITATIONS
 Only local file URIs are returned. The backend does not promise to attach the
 external terminal window to the calling application's window. Users maintain

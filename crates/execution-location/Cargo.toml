@@ -1,0 +1,11 @@
+[package]
+name = "termfilechooser-execution-location"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+termfilechooser-domain.workspace = true
+termfilechooser-routing-protocol.workspace = true
+termfilechooser-session-channel.workspace = true
+tokio.workspace = true

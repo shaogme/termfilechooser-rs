@@ -1,5 +1,5 @@
 [package]
-name = "termfilechooser-ui-protocol"
+name = "termfilechooser-session-channel"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,11 +7,7 @@ rust-version.workspace = true
 [dependencies]
 ciborium.workspace = true
 getrandom.workspace = true
+libc.workspace = true
 serde.workspace = true
-serde_bytes.workspace = true
 termfilechooser-domain.workspace = true
 tokio.workspace = true
-
-[dev-dependencies]
-termfilechooser-backend.workspace = true
-

@@ -1,5 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
+    error::Error as StdError,
+    fmt::{self, Display, Formatter},
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex},
@@ -8,30 +10,61 @@ use std::{
 use termfilechooser_domain::{
     PortalRequest, RequestError, RequestMode, RequestOutcome, RequestValidator, ResultValidator,
 };
-use termfilechooser_ui_protocol::{UiErrorCode, UiResult};
+use termfilechooser_execution_location::ExecutionLocationError;
+use termfilechooser_routing_protocol::RequestOperation;
+use termfilechooser_session_channel::{ExecutionErrorCode, ExecutionResult, SessionChannelError};
 use tokio::sync::Semaphore;
 use zbus::zvariant::OwnedValue;
 
 use crate::{options::PortalOptionDecoder, response::PortalResponseEncoder};
 
-pub type RequestFuture<'a> = Pin<Box<dyn Future<Output = UiResult> + Send + 'a>>;
+#[derive(Debug)]
+pub enum RequestExecutionError {
+    NoRoute(RequestOperation),
+    SessionChannel(SessionChannelError),
+    ExecutionLocation(ExecutionLocationError),
+    LocationNotFound(String),
+    ExecutorCatalogMismatch(String),
+    HelperExited,
+}
 
-pub trait RequestExecutor: Send + Sync + 'static {
+pub type RequestFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<ExecutionResult, RequestExecutionError>> + Send + 'a>>;
+
+pub trait RequestPipeline: Send + Sync + 'static {
     fn execute(&self, request: PortalRequest) -> RequestFuture<'_>;
 }
 
-#[derive(Clone, Copy)]
-pub struct UnavailableExecutor;
-
-impl RequestExecutor for UnavailableExecutor {
-    fn execute(&self, _request: PortalRequest) -> RequestFuture<'_> {
-        Box::pin(async { UiResult::Failed(UiErrorCode::Internal) })
+impl Display for RequestExecutionError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoRoute(operation) => {
+                write!(
+                    formatter,
+                    "no executor route matches {}",
+                    operation.as_str()
+                )
+            }
+            Self::SessionChannel(error) => write!(formatter, "session channel failed: {error}"),
+            Self::ExecutionLocation(error) => {
+                write!(formatter, "execution location failed: {error}")
+            }
+            Self::LocationNotFound(id) => {
+                write!(formatter, "execution location '{id}' is not configured")
+            }
+            Self::ExecutorCatalogMismatch(id) => {
+                write!(formatter, "route references unknown executor '{id}'")
+            }
+            Self::HelperExited => formatter.write_str("UI helper exited before returning a result"),
+        }
     }
 }
 
+impl StdError for RequestExecutionError {}
+
 #[derive(Clone)]
 pub struct BackendService {
-    executor: Arc<dyn RequestExecutor>,
+    pipeline: Arc<dyn RequestPipeline>,
     permits: Arc<Semaphore>,
     active_handles: Arc<Mutex<HashSet<String>>>,
 }
@@ -51,9 +84,9 @@ struct ActiveHandleGuard {
 }
 
 impl BackendService {
-    pub fn new(max_parallel_requests: usize, executor: Arc<dyn RequestExecutor>) -> Self {
+    pub fn new(max_parallel_requests: usize, pipeline: Arc<dyn RequestPipeline>) -> Self {
         Self {
-            executor,
+            pipeline,
             permits: Arc::new(Semaphore::new(max_parallel_requests.clamp(1, 64))),
             active_handles: Arc::new(Mutex::new(HashSet::new())),
         }
@@ -63,11 +96,11 @@ impl BackendService {
         &self,
         invocation: BackendInvocation,
     ) -> (u32, HashMap<String, OwnedValue>) {
-        let handle_guard = match self.begin_handle(invocation.handle.clone()) {
+        let _handle_guard = match self.begin_handle(invocation.handle.clone()) {
             Ok(guard) => guard,
             Err(()) => return PortalResponseEncoder::error(),
         };
-        let permit = match self.permits.clone().try_acquire_owned() {
+        let _permit = match self.permits.clone().try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => return PortalResponseEncoder::error(),
         };
@@ -78,12 +111,11 @@ impl BackendService {
         if RequestValidator::validate(&request).is_err() {
             return PortalResponseEncoder::error();
         }
-        let selected = self.executor.execute(request.clone()).await;
-        let outcome = Self::validated_outcome(&request, selected);
-        let encoded = PortalResponseEncoder::encode(outcome);
-        drop(permit);
-        drop(handle_guard);
-        encoded
+        let outcome = match self.pipeline.execute(request.clone()).await {
+            Ok(result) => Self::validated_outcome(&request, result),
+            Err(error) => Self::pipeline_failure(error),
+        };
+        PortalResponseEncoder::encode(outcome)
     }
 
     fn begin_handle(&self, handle: String) -> Result<ActiveHandleGuard, ()> {
@@ -98,22 +130,36 @@ impl BackendService {
         })
     }
 
-    fn validated_outcome(request: &PortalRequest, result: UiResult) -> RequestOutcome {
+    fn validated_outcome(request: &PortalRequest, result: ExecutionResult) -> RequestOutcome {
         match result {
-            UiResult::Selected(selected) => match ResultValidator::validate(request, selected) {
-                Ok(results) => RequestOutcome::Success(results),
-                Err(error) => RequestOutcome::Failed(error),
-            },
-            UiResult::Cancelled => RequestOutcome::Cancelled,
-            UiResult::Failed(UiErrorCode::InvalidRequest) => {
+            ExecutionResult::Selected(selected) => {
+                match ResultValidator::validate(request, selected) {
+                    Ok(results) => RequestOutcome::Success(results),
+                    Err(error) => RequestOutcome::Failed(error),
+                }
+            }
+            ExecutionResult::Cancelled => RequestOutcome::Cancelled,
+            ExecutionResult::Failed(ExecutionErrorCode::InvalidTask) => {
                 RequestOutcome::Failed(RequestError::InvalidOptions)
             }
-            UiResult::Failed(
-                UiErrorCode::UnsupportedCapability
-                | UiErrorCode::ManagerFailed
-                | UiErrorCode::ProtocolMismatch
-                | UiErrorCode::Internal,
+            ExecutionResult::Failed(
+                ExecutionErrorCode::ManagerFailed | ExecutionErrorCode::Internal,
             ) => RequestOutcome::Failed(RequestError::InvalidSelection),
+        }
+    }
+
+    fn pipeline_failure(error: RequestExecutionError) -> RequestOutcome {
+        match error {
+            RequestExecutionError::NoRoute(_) => {
+                RequestOutcome::Failed(RequestError::UnsupportedSelection)
+            }
+            RequestExecutionError::SessionChannel(_)
+            | RequestExecutionError::ExecutionLocation(_)
+            | RequestExecutionError::LocationNotFound(_)
+            | RequestExecutionError::ExecutorCatalogMismatch(_)
+            | RequestExecutionError::HelperExited => {
+                RequestOutcome::Failed(RequestError::InvalidSelection)
+            }
         }
     }
 }
@@ -132,6 +178,7 @@ mod tests {
         env::temp_dir,
         fs,
         future::pending,
+        io::ErrorKind,
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -139,47 +186,51 @@ mod tests {
     };
 
     use termfilechooser_domain::{
-        ChoiceSelection, LocalPath, PortalRequest, RequestId, RequestMode, RequestOptions,
-        SelectedFiles,
+        ChoiceSelection, LocalPath, PortalRequest, PortalResponseCode, RequestError, RequestId,
+        RequestMode, RequestOutcome, SelectedFiles,
     };
-    use termfilechooser_ui_protocol::UiResult;
+    use termfilechooser_execution_location::ExecutionLocationError;
+    use termfilechooser_routing_protocol::RequestOperation;
+    use termfilechooser_session_channel::{ExecutionResult, SessionChannelError};
     use tokio::{spawn, task::yield_now};
     use zbus::zvariant::{OwnedValue, Value};
 
     use crate::response::PortalResponseEncoder;
 
-    use super::{BackendInvocation, BackendService, RequestExecutor, RequestFuture};
+    use super::{
+        BackendInvocation, BackendService, RequestExecutionError, RequestFuture, RequestPipeline,
+    };
 
-    struct CountingExecutor {
+    struct CountingPipeline {
         calls: Arc<AtomicUsize>,
     }
 
-    impl RequestExecutor for CountingExecutor {
-        fn execute(&self, _request: PortalRequest) -> RequestFuture<'_> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { UiResult::Cancelled })
-        }
-    }
-
-    struct PendingExecutor {
+    struct PendingPipeline {
         calls: Arc<AtomicUsize>,
     }
 
-    struct SelectedExecutor {
+    struct SelectedPipeline {
         selection: SelectedFiles,
     }
 
-    impl RequestExecutor for PendingExecutor {
+    impl RequestPipeline for CountingPipeline {
+        fn execute(&self, _request: PortalRequest) -> RequestFuture<'_> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(ExecutionResult::Cancelled) })
+        }
+    }
+
+    impl RequestPipeline for PendingPipeline {
         fn execute(&self, _request: PortalRequest) -> RequestFuture<'_> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(pending())
         }
     }
 
-    impl RequestExecutor for SelectedExecutor {
+    impl RequestPipeline for SelectedPipeline {
         fn execute(&self, _request: PortalRequest) -> RequestFuture<'_> {
             let selection = self.selection.clone();
-            Box::pin(async move { UiResult::Selected(selection) })
+            Box::pin(async move { Ok(ExecutionResult::Selected(selection)) })
         }
     }
 
@@ -190,7 +241,7 @@ mod tests {
             }
             yield_now().await;
         }
-        panic!("request executor was not called {expected} times");
+        panic!("request pipeline was not called {expected} times");
     }
 
     fn invocation(handle: &str) -> BackendInvocation {
@@ -214,11 +265,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_and_failed_calls_return_empty_results_and_release_the_handle() {
+    async fn cancellation_returns_an_empty_reply_and_releases_the_portal_handle() {
         let calls = Arc::new(AtomicUsize::new(0));
         let service = BackendService::new(
             1,
-            Arc::new(CountingExecutor {
+            Arc::new(CountingPipeline {
                 calls: Arc::clone(&calls),
             }),
         );
@@ -231,11 +282,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_dropped_backend_call_releases_its_handle_and_concurrency_permit() {
+    async fn dropped_backend_calls_release_duplicate_handle_and_capacity_guards() {
         let calls = Arc::new(AtomicUsize::new(0));
         let service = BackendService::new(
             1,
-            Arc::new(PendingExecutor {
+            Arc::new(PendingPipeline {
                 calls: Arc::clone(&calls),
             }),
         );
@@ -246,6 +297,8 @@ mod tests {
                 .await
         });
         wait_for_calls(&calls, 1).await;
+        let duplicate = service.dispatch(invocation("/request/pending")).await;
+        assert_eq!(duplicate.0, 2);
         task.abort();
         let _ = task.await;
         let request_service = service.clone();
@@ -264,7 +317,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let service = BackendService::new(
             1,
-            Arc::new(PendingExecutor {
+            Arc::new(PendingPipeline {
                 calls: Arc::clone(&calls),
             }),
         );
@@ -279,11 +332,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn malformed_options_do_not_start_the_executor() {
+    async fn malformed_options_do_not_start_the_request_pipeline() {
         let calls = Arc::new(AtomicUsize::new(0));
         let service = BackendService::new(
             2,
-            Arc::new(CountingExecutor {
+            Arc::new(CountingPipeline {
                 calls: Arc::clone(&calls),
             }),
         );
@@ -310,7 +363,7 @@ mod tests {
         fs::write(&existing_file, b"content").expect("test file should be created");
         let open_service = BackendService::new(
             1,
-            Arc::new(SelectedExecutor {
+            Arc::new(SelectedPipeline {
                 selection: selected(
                     existing_file.to_str().expect("test path is UTF-8"),
                     Some(false),
@@ -333,7 +386,7 @@ mod tests {
         let save_target = directory.join("new file $.txt");
         let save_service = BackendService::new(
             1,
-            Arc::new(SelectedExecutor {
+            Arc::new(SelectedPipeline {
                 selection: selected(save_target.to_str().expect("test path is UTF-8"), None),
             }),
         );
@@ -346,33 +399,33 @@ mod tests {
         fs::remove_dir_all(directory).expect("test directory should be removed");
     }
 
-    #[test]
-    fn execution_results_are_validated_before_the_portal_reply() {
-        let request = PortalRequest {
-            request_id: RequestId::from_bytes([9; 16]),
-            app_id: "test.app".to_owned(),
-            parent_window: String::new(),
-            title: "Choose".to_owned(),
-            mode: RequestMode::OpenFile,
-            options: RequestOptions {
-                accept_label: None,
-                modal: false,
-                multiple: false,
-                directory: false,
-                writable: false,
-                filters: Vec::new(),
-                current_filter: None,
-                choices: Vec::new(),
-                current_folder: None,
-                current_name: None,
-                current_file: None,
-            },
-        };
-        let outcome = BackendService::validated_outcome(
-            &request,
-            UiResult::Selected(selected("/missing/termfilechooser-file", Some(false))),
+    #[tokio::test]
+    async fn route_session_launch_and_helper_failures_map_to_empty_portal_errors() {
+        let failures = [
+            RequestExecutionError::NoRoute(RequestOperation::OpenFile),
+            RequestExecutionError::SessionChannel(SessionChannelError::Timeout),
+            RequestExecutionError::ExecutionLocation(ExecutionLocationError::SpawnFailed(
+                ErrorKind::NotFound,
+            )),
+            RequestExecutionError::ExecutorCatalogMismatch("missing".to_owned()),
+            RequestExecutionError::LocationNotFound("host".to_owned()),
+            RequestExecutionError::HelperExited,
+        ];
+        assert_eq!(
+            BackendService::pipeline_failure(RequestExecutionError::NoRoute(
+                RequestOperation::OpenFile
+            )),
+            RequestOutcome::Failed(RequestError::UnsupportedSelection)
         );
-        let response = PortalResponseEncoder::encode(outcome);
+        for failure in failures {
+            assert_eq!(
+                BackendService::pipeline_failure(failure).response_code(),
+                PortalResponseCode::Error
+            );
+        }
+        let response = PortalResponseEncoder::encode(BackendService::pipeline_failure(
+            RequestExecutionError::HelperExited,
+        ));
         assert_eq!(response.0, 2);
         assert!(response.1.is_empty());
     }

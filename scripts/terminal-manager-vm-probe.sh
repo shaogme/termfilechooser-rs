@@ -19,7 +19,12 @@ rm -f "$save_target"
 
 cat > "$chooser_directory/terminal-test" <<'SCRIPT'
 #!/bin/sh
-printf '\n' | exec "$@"
+while [ "$#" -gt 0 ] && [ "$1" != "-e" ]; do
+    shift
+done
+[ "$#" -gt 0 ] || exit 2
+shift
+printf '\n' | "$@" >> "$HOME/terminal-test.log" 2>&1
 SCRIPT
 cat > "$chooser_directory/portal-chooser" <<'SCRIPT'
 #!/bin/sh
@@ -48,23 +53,46 @@ schema_version = 1
 [general]
 request_start_timeout_ms = 10000
 interaction_timeout_ms = 0
-ipc_timeout_ms = 5000
-runtime_subdir = "termfilechooser-rs-vm"
 
-[terminal]
-launcher = ["$chooser_directory/terminal-test", "{ui}", "--session", "{session}", "--title", "{title}"]
+[session_channel]
+ipc_timeout_ms = 5000
+
+[placement]
+default_location = "host"
+
+[[execution_locations]]
+id = "host"
+launcher = ["$chooser_directory/terminal-test", "-title", "{title}", "-e", "{ui}", "--session-bootstrap", "{session_bootstrap}"]
 title_format = "VM acceptance"
 
-[[managers]]
+[[executors]]
 id = "vm-portal-chooser"
 display_name = "VM portal chooser"
 sort_order = 10
 command = ["$chooser_directory/portal-chooser", "{operation}", "{start_directory}", "{result_file}"]
-capabilities = ["open-file", "open-multiple-files", "open-directory", "open-multiple-directories", "save-directory"]
 
 [chooser]
 initial_directory = "home"
-empty_selection = "cancel"
+
+[[routes]]
+operation = "open-file"
+executors = ["vm-portal-chooser"]
+
+[[routes]]
+operation = "open-multiple-files"
+executors = ["vm-portal-chooser"]
+
+[[routes]]
+operation = "open-directory"
+executors = ["vm-portal-chooser"]
+
+[[routes]]
+operation = "open-multiple-directories"
+executors = ["vm-portal-chooser"]
+
+[[routes]]
+operation = "save-directory"
+executors = ["vm-portal-chooser"]
 CONFIG
 
 export PATH="$chooser_directory:$PATH"
@@ -92,12 +120,15 @@ cleanup_service() {
 }
 trap cleanup_service EXIT
 
-"$portal_client_probe"
+if ! "$portal_client_probe"; then
+    cat "$HOME/terminal-test.log" >&2
+    exit 1
+fi
 if [[ -e "$save_target" ]]; then
     printf '%s\n' 'SaveFile unexpectedly created its target' >&2
     exit 1
 fi
-session_root="$runtime_directory/termfilechooser-rs-vm"
+session_root="$runtime_directory/termfilechooser-rs"
 if [[ -n "$(find "$session_root" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null)" ]]; then
     printf '%s\n' 'request session directory was not cleaned up after portal responses' >&2
     exit 1

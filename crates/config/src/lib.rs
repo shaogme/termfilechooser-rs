@@ -2,4 +2,4 @@
 
 mod config;
 
-pub use config::{Config, ConfigError, ManagerCapability, ManagerConfig};
+pub use config::{Config, ConfigError, ExecutionLocationConfig, ExecutorConfig, InitialDirectory};

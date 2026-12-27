@@ -48,7 +48,9 @@ quick command above. To focus on one crate, use, for example:
 ```sh
 cargo test -p termfilechooser-domain
 cargo test -p termfilechooser-config
-cargo test -p termfilechooser-ui-protocol
+cargo test -p termfilechooser-routing-protocol
+cargo test -p termfilechooser-session-channel
+cargo test -p termfilechooser-execution-location
 cargo test -p termfilechooser-manager
 cargo test -p termfilechooser-terminal-ui
 cargo test -p termfilechooser-backend
@@ -60,16 +62,19 @@ The crate-level tests cover these boundaries:
 | --- | --- | --- |
 | Request and result rules | `crates/domain/src/request.rs`, `result.rs` | Valid and invalid open/save request shapes, including multiple-directory opens; absolute, NUL-free request paths; filter and choice IDs and references; file versus directory results; result count and duplicate handling; save targets that may not exist yet; returned filter and choice validation; exact writable values for open results and omitted writable values for save results; and response codes that only expose results on success. |
 | Unix paths and URI conversion | `crates/domain/src/path.rs` | Preservation of non-UTF-8 path bytes, rejection of NUL bytes, and percent encoding of URI delimiters and non-UTF-8 bytes. |
-| Configuration | `crates/config/src/config.rs` | Parsing the checked-in example, manager sort order, supported schema version, required managers, defaults, operation placeholder and capability dependency validation, rejection of old placeholders and capability names, unique IDs and sort orders, and invalid display names. |
-| Helper protocol | `crates/ui-protocol/src/` | Typed messages and outcomes; CBOR frame round trips; big-endian length prefixes; size, empty, truncated, unknown-field, and trailing-data rejection; fragmented and coalesced reads; protocol version, request ID, nonce, and message-order checks. |
-| Manager process and result contract | `crates/manager/src/adapter.rs` | Operation argument expansion and byte paths; single and multiple NUL-delimited results; exit-status/cancellation agreement; malformed, absent, stale, non-regular, and oversized result files; path count and byte-length limits; exact capability matching; and command-start errors. |
-| Terminal UI and prompts | `crates/terminal-ui/src/run.rs`, `prompt.rs` | Mapping the four OpenFile option pairs to distinct operations; filtering single-directory managers from multiple-directory requests; automatic selection when one manager matches; selection and cancellation when several match; save-name traversal checks; one-based menu choices, invalid-answer retries, and cancellation on `q` or end of input. |
-| Backend request handling | `crates/backend/src/options.rs`, `response.rs`, `service.rs`, `session.rs`, `terminal.rs` | Portal option decoding and response encoding; cancellation and empty error results; duplicate handles and concurrency limits; malformed options; result revalidation; private session directory and socket permissions, peer credentials, and cleanup; and terminal argument expansion without shell processing. |
+| Configuration | `crates/config/src/config.rs` | Parsing the checked-in example, executor ordering, supported schema version, exact route tables, unknown executor and location rejection, old schema rejection, unique IDs and sort orders, placeholder validation, and invalid display names. |
+| Request routing | `crates/routing-protocol/src/lib.rs` | Exact operation matching, ordered candidates, and explicit route misses without fallback to a related operation. |
+| Session channel | `crates/session-channel/src/lib.rs` | Typed Attach, ExecuteTask, and ExecutionResult messages; private bootstrap permissions; same-UID peers; one-time credentials; dual ID checks; message order; CBOR frame limits; end-to-end task exchange; disabled interaction timeout independent from IPC timeout; and cleanup on completion or cancellation. |
+| Execution location | `crates/execution-location/src/lib.rs` | Placement lookup and host launcher rejection of unsupported placeholders. |
+| Manager process and result contract | `crates/manager/src/adapter.rs` | Operation argument expansion and byte paths; single and multiple NUL-delimited results; exit-status/cancellation agreement; malformed, absent, stale, non-regular, and oversized result files; path count and byte-length limits; and command-start errors. |
+| Terminal UI and prompts | `crates/terminal-ui/src/run.rs`, `prompt.rs` | Exact operation normalization, daemon-provided candidate selection, direct execution for one candidate, menu and cancellation for several, save-name traversal checks, one-based menu choices, invalid-answer retries, and cancellation on `q` or end of input. |
+| Backend request handling | `crates/backend/src/options.rs`, `response.rs`, `service.rs`, `runtime.rs` | Portal option decoding and response encoding; cancellation and empty error results; duplicate handles and concurrency limits; malformed options; route/session/location/helper failure mapping; final result revalidation; and composition of the three providers. |
 
-`crates/ui-protocol/tests/helper_flow.rs` is the workspace's integration test.
-It runs a fake helper and daemon through one complete Hello, Request, and
-Result exchange over a private Unix session. The other Rust tests are unit
-tests in their respective source files.
+The session-channel crate includes end-to-end Unix transport tests. They run
+a helper client and daemon channel through Attach, ExecuteTask, and
+ExecutionResult using a private bootstrap file, and verify that the IPC
+timeout does not cap an interaction when its timeout is disabled. The other
+Rust tests are unit tests in their respective source files.
 
 The Rust suite checks components and their local contracts. The separate
 deployment checks below exercise D-Bus activation, portal selection, and
@@ -182,7 +187,7 @@ client probe. Its scripted scenarios check:
 | `yazi-single`, `ranger-single` | The manager menu appears for file-open requests supported by both adapters, the chosen manager runs, and the portal returns the expected URI. |
 | `yazi-multiple`, `open-multiple-files` | Both adapters can return two file URIs for a multiple-file request, with the scripted manager choice selecting Yazi or ranger. |
 | `open-directory` | The directory-capable ranger adapter is selected from the menu and returns the selected directory URI. |
-| `open-multiple-directories` | A deterministic manager returns two directory URIs. The ranger manager declares only `open-directory`, is filtered out, and does not appear in a manager menu. |
+| `open-multiple-directories` | A deterministic executor returns two directory URIs. The exact route names only that executor; ranger does not appear in a manager menu. |
 | `save-file` | Ranger selects the destination directory, the UI proposes the requested name, and the backend returns the target URI without creating the file. |
 | `cancel-menu`, `cancel-manager` | Cancelling before manager launch and cancelling inside a launched manager both return cancellation. |
 | `writable-open` | The backend FileChooser D-Bus method launches Yazi with the same `open-file` operation as an ordinary open, completes selection, and returns the expected URI with `writable=true`. Unit tests verify explicit `writable=false` results for ordinary opens and omission for SaveFile. |

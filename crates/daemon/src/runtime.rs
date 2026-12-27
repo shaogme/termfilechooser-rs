@@ -1,9 +1,17 @@
 use std::{env, error::Error, ffi::OsString, path::PathBuf, sync::Arc, time::Duration};
 
 use termfilechooser_backend::{
-    BACKEND_BUS_NAME, BackendInterface, BackendService, TerminalExecutor, TerminalExecutorOptions,
+    BACKEND_BUS_NAME, BackendInterface, BackendRuntime, BackendRuntimeOptions, BackendService,
 };
-use termfilechooser_config::Config;
+use termfilechooser_config::{Config, InitialDirectory};
+use termfilechooser_domain::LocalPath;
+use termfilechooser_execution_location::{
+    ExecutionLocationId, ExecutionLocationRegistry, ExecutionPlacement, HostTerminalLocation,
+};
+use termfilechooser_routing_protocol::ExactOperationRouter;
+use termfilechooser_session_channel::{
+    ChooserSettings, ExecutorCandidate, TaskLimits, UnixSessionChannelFactory,
+};
 use tokio::signal::ctrl_c;
 use zbus::Connection;
 
@@ -92,19 +100,60 @@ impl Daemon {
             0 => None,
             milliseconds => Some(Duration::from_millis(milliseconds)),
         };
-        let executor = TerminalExecutor::new(TerminalExecutorOptions {
-            launcher: config.terminal_launcher().to_vec(),
-            title_format: config.terminal_title_format().to_owned(),
-            ui_path,
-            runtime_subdir: config.runtime_subdir().to_owned(),
-            request_start_timeout: Duration::from_millis(config.request_start_timeout_ms()),
+        let channels = UnixSessionChannelFactory::from_runtime_environment(
+            Duration::from_millis(config.request_start_timeout_ms()),
+            Duration::from_millis(config.ipc_timeout_ms()),
+            config.max_frame_bytes(),
+        )?;
+        let mut locations = ExecutionLocationRegistry::default();
+        for location in config.execution_locations() {
+            locations.insert(Arc::new(HostTerminalLocation::new(
+                ExecutionLocationId::new(location.id()),
+                location.launcher().to_vec(),
+            )));
+        }
+        let executors = config
+            .executors()
+            .iter()
+            .map(|executor| ExecutorCandidate {
+                id: executor.id().to_owned(),
+                display_name: executor.display_name().to_owned(),
+                command: executor.command().to_vec(),
+            })
+            .collect();
+        let location_config = config
+            .execution_location(config.placement_id())
+            .ok_or("configured default execution location was not found")?;
+        let current_directory = env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+        let default_directory = match config.initial_directory() {
+            InitialDirectory::Current => current_directory,
+            InitialDirectory::Home => env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_dir())
+                .unwrap_or(current_directory),
+        };
+        let runtime = BackendRuntime::new(BackendRuntimeOptions {
+            router: Arc::new(ExactOperationRouter),
+            routes: config.routes(),
+            executors,
+            channels: Arc::new(channels),
+            locations,
+            placement: ExecutionPlacement::new(ExecutionLocationId::new(config.placement_id())),
+            helper_binary: ui_path,
+            title_format: location_config.title_format().to_owned(),
+            chooser: ChooserSettings {
+                default_directory: LocalPath::new(default_directory),
+                interaction_timeout_ms: config.interaction_timeout_ms(),
+            },
+            limits: TaskLimits {
+                max_uri_count: config.max_uri_count(),
+                max_path_bytes: config.max_path_bytes(),
+            },
             interaction_timeout,
-            ipc_timeout: Duration::from_millis(config.ipc_timeout_ms()),
-            max_frame_bytes: config.max_ipc_frame_bytes(),
         });
         let backend = BackendInterface::new(BackendService::new(
             config.max_parallel_requests(),
-            Arc::new(executor),
+            Arc::new(runtime),
         ));
         backend.register(&connection).await?;
         connection.request_name(BACKEND_BUS_NAME).await?;

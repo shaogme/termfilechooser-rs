@@ -1,376 +1,243 @@
-# Design
+# Design and request lifecycle
 
-## Purpose and scope
+`termfilechooser-rs` is a backend for the XDG Desktop Portal FileChooser
+interface. It accepts portal requests over the session D-Bus, opens a terminal
+through a configured launcher, and delegates filesystem navigation to a
+configured external file manager. A small helper process coordinates the
+manager and returns the selected paths to the daemon.
 
-`termfilechooser-rs` is a Linux implementation of the XDG Desktop Portal
-`org.freedesktop.impl.portal.FileChooser` backend. Applications continue to
-call the normal portal API. After the desktop portal selects this backend, the
-daemon opens a terminal, starts the helper UI, and delegates file navigation
-to a user-configured command.
+The project separates portal protocol handling from manager command-line
+syntax. The daemon owns portal requests, routing, session setup, and final
+validation. The helper owns terminal interaction and runs the selected manager
+command. A user-provided command or wrapper translates between a manager's
+native output and the stable `nul-paths-v1` result file protocol.
 
-The implementation supports the portal `OpenFile` and `SaveFile` methods and
-returns local `file://` URIs. Open requests can select files, multiple files,
-or directories. A save request asks the configured manager for a directory,
-then asks for a file name in the terminal UI. The backend returns the proposed
-path; it does not create or write the file.
-
-The project provides a generic manager command protocol. It does not bundle a
-file manager, implement file manager specific command-line handling, or
-provide a graphical chooser. A manager command and terminal emulator are
-selected by the user in configuration. There is no implicit manager: at least
-one `[[managers]]` entry is required before the backend can start.
-
-## Architecture
-
-The workspace separates portal integration, domain rules, terminal behavior,
-and manager process integration:
-
-| Crate | Responsibility |
-| --- | --- |
-| `termfilechooser-domain` (`crates/domain`) | Request and result models, Unix byte paths, request validation, result validation, and portal outcome types. |
-| `termfilechooser-config` (`crates/config`) | Loads schema version 1 TOML, rejects unknown fields and invalid values, and sorts manager entries by `sort_order`. |
-| `termfilechooser-ui-protocol` (`crates/ui-protocol`) | Defines versioned CBOR messages, length-prefixed framing, protocol errors, and the daemon-side session state machine. |
-| `termfilechooser-manager` (`crates/manager`) | Checks manager capabilities, expands command arguments, runs the selected command, and parses its NUL-delimited result file. |
-| `termfilechooser-terminal-ui` (`crates/terminal-ui`) | Implements the helper's IPC flow, terminal prompts, manager selection, and save-target construction. |
-| `termfilechooser-backend` (`crates/backend`) | Implements the portal D-Bus interface, validates and limits calls, creates private helper sessions, and launches the terminal/helper exchange. |
-| `termfilechooser-daemon` (`crates/daemon`) | Loads daemon configuration, composes the backend, owns the session bus name, and handles command-line modes. |
-| `termfilechooser-ui` (`crates/ui`) | Small executable entry point for the terminal helper. |
-
-The main dependency direction is:
+## Component layout
 
 ```mermaid
 flowchart LR
-    daemon[daemon] --> backend[backend]
-    daemon --> config[config]
-    backend --> domain[domain]
-    backend --> protocol[ui-protocol]
-    protocol --> domain
-    ui[ui executable] --> terminalui[terminal-ui]
-    terminalui --> config
-    terminalui --> manager[manager]
-    terminalui --> protocol
-    terminalui --> domain
-    manager --> config
-    manager --> domain
+    App[Portal client application] --> XDP[xdg-desktop-portal]
+    XDP -->|OpenFile / SaveFile over D-Bus| Backend[termfilechooser-backend]
+    Config[Validated configuration] --> Daemon[termfilechooser-daemon]
+    Daemon --> Backend
+    Backend --> Route[Exact operation router]
+    Route -->|executor candidates| Backend
+    Backend -->|task and bootstrap path| Channel[Private Unix session channel]
+    Backend -->|launch argv| Terminal[Configured terminal]
+    Terminal --> Helper[termfilechooser-ui]
+    Helper <-->|authenticated CBOR task/result| Channel
+    Helper -->|argv, inherited terminal streams| Manager[Configured manager command]
+    Manager -->|NUL-terminated path bytes| ResultFile[Private result file]
+    ResultFile --> Helper
+    Helper -->|validated selection| Backend
+    Backend -->|file URIs and portal options| XDP
+    XDP --> App
 ```
 
-The backend does not depend on manager-specific behavior. The manager crate
-only knows the configured argv template, the explicit request operation, and
-the result file contract. This keeps portal request decoding and D-Bus
-response encoding separate from external command integration.
+The workspace crates divide those responsibilities as follows:
+
+| Crate | Responsibility |
+| --- | --- |
+| `domain` | Portal request and result types, Unix byte-preserving local paths, and request/result validation. |
+| `config` | TOML loading, schema validation, executor ordering, and compilation of configured routes. |
+| `routing-protocol` | Normalized operation names and the exact-operation router interface. |
+| `session-channel` | Private per-request Unix socket, bootstrap document, bounded CBOR frames, authentication, and task/result messages. |
+| `execution-location` | Execution-location registry and direct launch of the configured host terminal command. |
+| `manager` | Direct executor invocation and parsing of `nul-paths-v1` output. |
+| `terminal-ui` | Helper session, manager selection, prompts, save-name handling, and helper-side result validation. |
+| `backend` | D-Bus FileChooser methods, option decoding, request concurrency, orchestration, and portal response encoding. |
+| `daemon` | Configuration snapshot, runtime wiring, session-bus registration, and process lifetime. |
+| `ui` | Small executable entry point for `terminal-ui`. |
 
 ## Request lifecycle
 
-```mermaid
-sequenceDiagram
-    participant App as Portal client
-    participant Portal as xdg-desktop-portal
-    participant Daemon as termfilechooser-daemon
-    participant Terminal as Terminal emulator
-    participant UI as termfilechooser-ui
-    participant Manager as Configured manager command
+1. **Portal call and option decoding.** `BackendInterface` exports the
+   `org.freedesktop.impl.portal.FileChooser` interface at
+   `/org/freedesktop/portal/desktop`, with `OpenFile` and `SaveFile` methods.
+   The backend converts the D-Bus arguments and supported option values into a
+   `PortalRequest`. It assigns a random request ID, normalizes filters and
+   choices, and decodes path options from the portal's NUL-terminated Unix
+   byte arrays. Known option values with an invalid D-Bus type or malformed
+   path encoding fail before any process is started.
 
-    App->>Portal: OpenFile or SaveFile
-    Portal->>Daemon: D-Bus method call
-    Daemon->>Daemon: Decode options, validate request, reserve handle and capacity
-    Daemon->>Daemon: Create private request directory, socket, and nonce
-    Daemon->>Terminal: Launch configured terminal and helper argv
-    UI->>Daemon: Connect to request socket and send Hello
-    Daemon->>UI: Send validated request
-    UI->>UI: Filter configured managers by requested capability
-    opt Multiple managers support this request
-        UI->>UI: Prompt for one manager
-    end
-    UI->>Manager: Run selected argv in start directory
-    Manager-->>UI: Exit status and NUL path result file
-    UI->>UI: Prompt for filters, choices, or save name as needed
-    UI->>Daemon: Selected, cancelled, or failed result
-    Daemon->>Daemon: Validate selected paths and portal fields
-    Daemon->>Portal: Portal response and local file URIs
-    Portal-->>App: Response
-    Daemon->>Daemon: Remove private request directory
-```
+2. **Request admission and validation.** `BackendService` rejects a request
+   when its D-Bus handle is already active or when all configured request
+   permits are in use; it does not queue calls waiting for capacity. The
+   service validates request text, IDs, filter and choice references, path
+   shape, and mode-specific constraints. `SaveFile` cannot request multiple,
+   directory, or writable selection. `OpenFile` may request one or multiple
+   files or directories.
 
-For each D-Bus call, the backend creates a random 128-bit request ID. It is
-separate from the portal's request handle. The active handle is reserved while
-the call runs so that a duplicate in-flight handle fails. A semaphore enforces
-`general.max_parallel_requests`; requests over capacity fail immediately
-instead of waiting in a queue.
+3. **Operation normalization and routing.** `RequestOperation::from_request`
+   maps the portal mode and the `multiple` / `directory` flags to one exact
+   operation:
 
-The backend decodes D-Bus options into a `PortalRequest`, applies domain
-validation, and starts one `TerminalExecutor` exchange. The executor creates
-the helper session before spawning the terminal, so the helper can connect as
-soon as it starts. Once the helper result arrives, the backend validates it
-again before creating a portal response. This second validation is an
-important boundary: manager output and helper IPC are not trusted as final
-portal results.
+   | Portal request | Operation |
+   | --- | --- |
+   | One file | `open-file` |
+   | Multiple files | `open-multiple-files` |
+   | One directory | `open-directory` |
+   | Multiple directories | `open-multiple-directories` |
+   | Save a file (directory-selection stage) | `save-directory` |
 
-### Manager selection and request mapping
+   The current `ExactOperationRouter` looks up only that operation. A route
+   miss is an error; for example, a route for `open-directory` is not used for
+   `open-multiple-directories`. The configured executor IDs are ordered by
+   ascending `sort_order`. Application ID is carried in the route query but
+   does not affect the current route table.
 
-The UI maps the request's directory and multiple options to one explicit
-manager operation:
+4. **Chooser start directory and session creation.** The daemon chooses the
+   parent of a valid requested `current_file` first, then a valid
+   `current_folder`, otherwise the startup-resolved configured fallback
+   (`home` or `current`). It creates a private session channel and launches
+   the configured host terminal with the helper executable, formatted title,
+   and bootstrap-file path. The title combines `title_format` and the portal
+   title, removes control characters, and is capped at 160 characters.
+   Launcher and executor commands are argument vectors. Neither is
+   interpreted by a shell.
 
-| Portal request | Manager operation | Required capability | Path kind |
-| --- | --- | --- | --- |
-| `OpenFile`, `directory=false`, `multiple=false` | `open-file` | `open-file` | Existing regular file |
-| `OpenFile`, `directory=false`, `multiple=true` | `open-multiple-files` | `open-multiple-files` | Existing regular files |
-| `OpenFile`, `directory=true`, `multiple=false` | `open-directory` | `open-directory` | Existing directory |
-| `OpenFile`, `directory=true`, `multiple=true` | `open-multiple-directories` | `open-multiple-directories` | Existing directories |
-| `SaveFile` | `save-directory` | `save-directory` | Existing directory |
+5. **Helper attachment and manager choice.** The helper accepts only
+   `--session-bootstrap PATH`, attaches to the session channel, and receives an
+   `ExecuteTask` containing the validated request, ordered executor
+   candidates, chooser settings, and limits. It does not read configuration
+   or reconstruct defaults from its own environment. With one candidate it
+   starts that command directly; with several, it presents a numbered menu.
+   An empty candidate list is treated as an invalid task.
 
-Managers that do not declare the exact operation capability are skipped. A
-single-directory manager is not a fallback for a multiple-directory request.
-The `open-multiple-files` capability requires `open-file`, and
-`open-multiple-directories` requires `open-directory`. No compatible manager
-produces an unsupported-capability result. A single compatible manager runs
-without a manager-selection prompt. Multiple matches are shown in ascending
-`sort_order` as `display_name (id)` and require a numbered choice. Invalid
-manager-menu input is reprompted; `q` or end of input cancels the request.
-Manager choice is local to that request.
+6. **Manager execution and path parsing.** The helper starts the chosen
+   executor directly, sets its working directory to the resolved start
+   directory, and inherits the terminal's standard streams. The manager must
+   write its selection to the private `{result_file}` path. The helper removes
+   any stale result file before launch. A successful command must exit `0`
+   and produce a regular, non-empty result file containing absolute Unix path
+   bytes, with a NUL byte after every path, including the last one. Exit `1`
+   with a missing or empty file means cancellation. Other exit statuses,
+   malformed data, relative paths, excessive output, or a mismatch between
+   exit status and file content are failures. The result read is capped at 16
+   MiB; configured path-count and path-byte limits are applied while parsing.
 
-The helper asks for the returned filter and portal choices after the manager
-has returned selected paths. Each prompt starts at the request's current or
-initial value. A one-option filter or choice is selected without asking for
-input.
+7. **Terminal prompts and helper-side validation.** For successful manager
+   output, the helper prompts for a portal filter and each portal choice, then
+   validates the selection before sending it. Filter rules are passed through
+   as portal metadata: this helper presents the filter names and returns the
+   selected filter, but does not translate filter rules into manager-specific
+   filtering behavior. Choice IDs and values must match the request.
 
-## Private helper session and IPC
+   For a save request, the manager selects exactly one existing directory.
+   The helper proposes `current_name`, or the basename of `current_file` when
+   it can be represented as text, and prompts for a name. It accepts a single
+   filename within the selected directory, rejects path traversal and
+   absolute names, and asks before replacing an existing regular file. It
+   returns the proposed target path; it does not create or write the file.
 
-For a request ID `id`, the daemon uses:
+8. **Daemon-side validation and portal response.** The daemon validates the
+   helper result again. It deduplicates identical paths while preserving the
+   first occurrence, checks count and absolute-path requirements, verifies
+   that open selections exist and have the requested file/directory type,
+   validates save targets, and checks filters, choices, and the requested
+   writable value. It converts paths to local `file://` URIs and encodes the
+   portal response. Success uses response code `0`; cancellation uses `1`;
+   invalid requests, route misses, launch failures, and invalid results use
+   error code `2`.
 
-```text
-$XDG_RUNTIME_DIR/<runtime_subdir>/<id>/
-    helper.sock
-    nonce
-    manager-result
-```
+## Data and validation boundaries
 
-`runtime_subdir` is a single path component. The runtime directory must be
-absolute, owned by the effective user, and inaccessible to group and other
-users. The project-owned root and per-request directory use mode `0700`; the
-Unix socket and nonce file use mode `0600`. The daemon checks the socket peer's
-kernel credentials and accepts only a helper running under the same user ID.
-The session directory is removed when its request session is dropped.
+`LocalPath` stores a `PathBuf` and serializes its Unix bytes as a CBOR byte
+string. It does not require UTF-8, so spaces, newlines, and non-UTF-8 file
+names survive the manager protocol and helper IPC without lossy conversion.
+NUL is rejected because it cannot be part of a Unix path and is reserved as
+the record separator in manager output. `file_uri()` performs the final URI
+encoding after the path passes validation.
 
-The nonce is 32 random bytes. The helper reads it from the private session
-directory and sends it in its first message along with the request ID and
-protocol version. The daemon requires the matching ID and nonce, protocol
-major version 1, and a minor version no newer than the version it supports.
-The protocol state machine accepts one ordered exchange only:
+Validation happens at more than one boundary by design. The backend validates
+the incoming portal request before routing. The helper validates the request
+it receives and checks manager output before returning it. The backend then
+validates the returned selection independently before it becomes a portal
+success response. This prevents malformed helper data from bypassing portal
+request constraints.
 
-1. Helper sends `Hello`.
-2. Daemon sends `Request`.
-3. Helper sends `Result`.
+The manager result contract is deliberately small and manager-independent:
 
-Messages use CBOR payloads prefixed by a four-byte unsigned big-endian payload
-length. Empty, oversized, truncated, malformed, trailing-data, out-of-order,
-and mismatched-ID messages are rejected. The current protocol version is
-`1.0`. Message structures deny unknown fields.
+| Exit status | Result file | Interpretation |
+| --- | --- | --- |
+| `0` | Regular, non-empty file with valid NUL-terminated absolute paths | Selection |
+| `1` | Missing or empty | Cancellation |
+| Any other status | Any content | Failure |
 
-The configured frame limit defaults to 1 MiB and may be set from 1 KiB through
-16 MiB. `request_start_timeout_ms` bounds the wait for the helper to connect.
-`ipc_timeout_ms` bounds reading the helper hello and writing the request.
-`interaction_timeout_ms` bounds the wait for the final helper result; zero
-means no interaction timeout. The manager's own command execution is
-synchronous inside the helper and has no separate manager-command timeout.
+Output paths must refer to existing regular files for file-open requests and
+existing directories for directory-open requests. For save requests the
+manager returns an existing directory, after which the helper builds the
+target file path. The manager is a user-configured process with the user's
+normal privileges; this protocol does not sandbox it.
 
-## Configuration and command execution
+## Session channel and process lifetime
 
-The config path is
-`$XDG_CONFIG_HOME/termfilechooser-rs/config.toml`, or
-`~/.config/termfilechooser-rs/config.toml` when
-`XDG_CONFIG_HOME` is unset. The parser accepts schema version 1 only, applies
-defaults to omitted fields, and rejects unknown fields. The daemon loads its
-configuration at startup. Each helper loads configuration when it starts.
-There is no automatic migration for the removed `chooser.command` and
-`chooser.capabilities` fields; manager commands now live in one or more
-`[[managers]]` entries.
+Each request gets its own session directory below `$XDG_RUNTIME_DIR`, with a
+Unix socket and a bootstrap file. The implementation checks that the runtime
+directory is owned by the effective user and has mode `0700`; the private
+root and session directory use the same mode. The socket and bootstrap file
+use mode `0600`. The bootstrap document contains the endpoint, request and
+session IDs, a random 32-byte one-time credential, and the IPC limits. Only
+the bootstrap path is passed on the terminal command line.
 
-Relevant defaults and bounds are:
+Both channel peers check Unix peer credentials and require the same effective
+UID. The helper presents the one-time credential when attaching. Messages are
+CBOR payloads prefixed by a four-byte big-endian length, bounded by
+`session_channel.max_frame_bytes`, and carry both session and request IDs.
+The allowed exchange is attach, task, then result. Unexpected message order,
+wrong IDs, invalid bootstrap metadata, oversized frames, and timeouts fail the
+request. The daemon removes the session directory when the channel is dropped;
+the helper removes its per-request result workspace when its task ends.
 
-| Setting | Default | Validation / behavior |
-| --- | ---: | --- |
-| `general.log_level` | `info` | Accepts `error`, `warn`, `info`, `debug`, or `trace`; currently validated but not connected to a logging framework. |
-| `general.max_parallel_requests` | `4` | 1–64 concurrent requests. |
-| `general.request_start_timeout_ms` | `10000` | 100–120000 ms. |
-| `general.interaction_timeout_ms` | `0` | `0` disables it; otherwise 1000–86400000 ms. |
-| `general.ipc_timeout_ms` | `5000` | 100–120000 ms. |
-| `general.runtime_subdir` | `termfilechooser-rs` | One non-empty path component. |
-| `chooser.initial_directory` | `home` | `home` or `current`; an existing request directory takes precedence. |
-| `chooser.empty_selection` | `cancel` | Only `cancel` is accepted. |
-| `limits.max_uri_count` | `256` | 1–4096 results for either multiple-selection operation. |
-| `limits.max_ipc_frame_bytes` | `1048576` | 1024–16777216 bytes. |
-| `limits.max_path_bytes` | `4096` | 1–1048576 bytes for manager output paths. |
+`request_start_timeout_ms` bounds how long the daemon waits for the helper to
+attach. `ipc_timeout_ms` bounds individual IPC steps. A nonzero
+`interaction_timeout_ms` bounds the helper's wait for its final result,
+including manager activity and prompts; `0` disables that overall interaction
+timeout. The daemon also monitors the terminal process. If it exits before
+returning a result, the backend allows a short drain for a final IPC message,
+then reports a helper-exit failure. The terminal is launched with disconnected
+standard streams; the terminal itself provides the interactive TTY used by
+the helper and manager.
 
-Manager IDs must be unique lowercase ASCII letters, digits, `-`, or `_`.
-Display names must contain 1–80 non-control characters. Sort orders and IDs
-must be unique. Each manager needs a non-empty argv command and at least one
-known capability; capabilities cannot repeat, `open-multiple-files` requires
-`open-file`, and `open-multiple-directories` requires `open-directory`.
+## Configuration and extension points
 
-Commands are arrays of argv values. No shell is used, and no shell quoting,
-variable expansion, or glob expansion occurs. Placeholders are expanded
-within each argv value while preserving argument boundaries.
+The daemon loads and validates one configuration snapshot at startup. Unknown
+fields are rejected. At least one executor and exactly one `host` execution
+location are required by the current config validator. Routes name exact
+operations and known executor IDs; entries for one operation can list several
+executors to offer a per-request menu. Configuration changes require a daemon
+restart.
 
-The terminal launcher supports `{ui}`, `{session}`, and `{title}`. The daemon
-finds `termfilechooser-ui` next to its own executable. The title is built from
-`terminal.title_format` and the portal title, with control characters removed
-and a 160-character display limit. The terminal process receives no stdin,
-stdout, or stderr from the daemon.
+The main runtime defaults are four parallel portal requests, a 10-second
+helper-start window, a 5-second timeout for each IPC step, and no overall
+interaction timeout. The default result limits are 256 paths and 4096 bytes
+per path; the CBOR frame limit defaults to 1 MiB. The configuration reference
+documents accepted ranges and all other settings.
 
-Manager commands support `{operation}`, `{start_directory}`, and
-`{result_file}`. The operation is one of `open-file`, `open-multiple-files`,
-`open-directory`, `open-multiple-directories`, and `save-directory`.
-`{result_file}` must appear at least once. The manager runs with
-`start_directory` as its working directory and inherits the terminal's
-standard streams, allowing the configured manager's own terminal UI to be
-used. The wrapper interface is `wrapper OPERATION START_DIRECTORY
-RESULT_FILE`; old `{intent}`/`{multiple}` placeholders and four-argument
-wrappers are rejected.
+The code exposes interfaces for the main replaceable boundaries:
 
-### Manager result contract: `nul-paths-v1`
+- `RequestRouter` selects executor IDs from a route table. The current
+  implementation is `ExactOperationRouter`.
+- `SessionChannelFactory` creates the per-request task/result channel. The
+  current implementation is `UnixSessionChannelFactory`.
+- `ExecutionLocation` launches the helper in a location. The registry and
+  placement types support that boundary, while configuration currently
+  validates only the `host` location.
+- `RequestPipeline` lets the D-Bus-facing service delegate request execution;
+  `BackendRuntime` implements the production pipeline.
 
-The manager writes the selected absolute Unix path bytes to the supplied
-result file. Paths are separated by NUL bytes and the final path must also end
-with NUL. This byte-oriented format preserves newlines and non-UTF-8 path
-bytes. The backend does not parse or execute manager-specific command syntax.
+This keeps portal handling independent of each manager's CLI. Adding a
+manager normally means supplying an executable wrapper that accepts the
+configured placeholders and emits `nul-paths-v1` output, then adding its ID to
+the desired routes. See [File manager support](support.md) for adapter
+examples and [Configuration](config.md) for exact fields and limits.
 
-- Exit status `0`: the result file must exist and contain one or more valid
-  paths. A single-selection operation returns one path; either multiple-
-  selection operation uses `limits.max_uri_count`.
-- Exit status `1`: cancellation. The result file must be absent or empty.
-- Any other exit status, malformed output, missing success output, or
-  non-regular result file fails the request.
+## Current behavioral boundaries
 
-The result file is removed before command execution. Reads are capped at 16
-MiB. Every path must be non-empty, absolute, and no longer than
-`limits.max_path_bytes`. The generic dispatcher enforces this protocol only;
-users maintain and validate their configured manager commands.
-
-## Domain model and validation
-
-`PortalRequest` carries the generated request ID, application ID, parent
-window identifier, title, mode, and options. Options include accept label,
-modal, multi-select, directory, writable, filters, choices, current folder,
-current name, and current file. Unix paths are represented as raw byte paths
-rather than UTF-8 strings, so non-UTF-8 file names can pass through IPC and
-manager output without replacement characters.
-
-Request validation rejects unsupported save combinations, invalid or
-relative paths, embedded NUL bytes, oversized text, too many filters or
-choices, duplicate IDs, empty required labels/values, and invalid current
-filter or choice references. Text fields are capped at 65536 bytes; filters
-and choices are each capped at 1024 entries; path fields are capped at 1 MiB.
-
-For `OpenFile`, the helper returns `writable` with the same value as the
-request: `true` for a writable request and `false` for an ordinary open. This
-value is part of the backend response; it does not choose a different manager
-operation, add a manager capability, or change filesystem permissions. The
-backend validates the selected path's file or directory type but does not
-infer writability from filesystem metadata, and the helper does not modify the
-selected file. Successful `SaveFile` results omit `writable`.
-
-The terminal UI displays the request title and application ID. It does not
-attach to the portal's parent window, and the `modal` and `accept_label`
-fields do not alter terminal behavior.
-
-### Open and save behavior
-
-For opening, a manager result must name an existing regular file, or an
-existing directory when the request sets `directory=true`. Paths must be
-absolute. Empty selections are invalid as results; manager cancellation is a
-separate outcome. Duplicate paths are removed while preserving the first
-occurrence and selection order. Single-open requests require exactly one
-unique path; multiple-open requests allow up to 4096 unique paths at the
-domain boundary, with the configured manager limit optionally lower.
-
-The start directory is chosen in this order:
-
-1. The parent of a requested `current_file`, if it exists as a directory.
-2. The requested `current_folder`, if it exists as a directory.
-3. `$HOME` when `chooser.initial_directory = "home"` and it exists as a
-   directory.
-4. The process current directory, falling back to `/` if it cannot be read.
-
-For saving, the manager selects a directory. The helper proposes a file name
-from `current_name`, then the basename of `current_file`, or prompts for one.
-The name must be a single relative path component; empty names, `.`, `..`,
-and path traversal are rejected. If the target already exists, it must be a
-regular file and the helper asks for overwrite confirmation. The result
-validator requires an existing parent directory and an absent or regular-file
-target. No file is created or truncated by this flow.
-
-After UI validation, selected Unix paths are converted to `file://` URIs with
-URI escaping. The D-Bus success response contains `uris` and, when present,
-`current_filter`, `choices`, and `writable`. Cancellation and error responses
-have no result fields. Portal response codes are `0` for success, `1` for
-cancellation, and `2` for error.
-
-## Failure handling and resource ownership
-
-Invalid D-Bus option types, invalid request models, duplicate in-flight
-handles, request saturation, session setup failures, terminal launch failures,
-IPC failures, helper failures, and invalid selected results all end as portal
-errors. Manager cancellation, manager-menu cancellation, EOF at a user prompt,
-and a declined overwrite return cancellation. A save target that fails
-validation or a manager command that exits unexpectedly returns an error.
-
-Request-handle membership, semaphore permits, child-process ownership, and
-request-session directories are scoped to the call. Rust drop guards release
-the handle and permit when the call completes or is cancelled. Dropping an
-active request session removes its directory; the terminal child is configured
-for kill-on-drop. Errors sent to the portal use the standard error response
-without partial result values; diagnostics from configured manager failures
-are written by the helper to stderr.
-
-## Security and trust boundaries
-
-The daemon and helper communicate over a per-request Unix socket inside a
-private runtime directory. Directory ownership/modes, socket permissions,
-same-user peer credentials, a random nonce, request IDs, protocol sequencing,
-and bounded frame lengths protect the local IPC boundary. Path values remain
-byte paths until URI conversion, avoiding lossy decoding.
-
-Terminal and manager commands are started directly from validated argv
-arrays, without a shell. Displayed text has control characters removed and
-is length-limited. Configured commands are still user-selected programs that
-run as the user with inherited terminal streams; the manager protocol is not
-a sandbox and does not isolate those programs from the user's normal
-permissions.
-
-## Packaging and integration
-
-The daemon registers `org.freedesktop.impl.portal.desktop.termfilechooser_rs`
-on the user's session bus and exports
-`org.freedesktop.impl.portal.FileChooser` at
-`/org/freedesktop/portal/desktop`. The portal descriptor advertises that
-interface. The D-Bus activation service starts `termfilechooser-daemon` from
-the installation prefix. The daemon expects `termfilechooser-ui` beside the
-daemon executable.
-
-Portal selection is controlled by `portals.conf`, for example:
-
-```ini
-[preferred]
-org.freedesktop.impl.portal.FileChooser=termfilechooser-rs;gtk
-```
-
-The backend can coexist with other chooser backends; the left-to-right list
-provides fallback order. The Make and Nix packaging definitions install the
-two binaries, portal and D-Bus metadata, sample configuration, and manual
-pages. The daemon also supports `--check-config PATH`, `--version`, and
-`--help`.
-
-## Tests and verification seams
-
-Unit tests cover domain validation, config validation, IPC framing and state
-transitions, manager command expansion and result parsing, portal encoding,
-request concurrency, and terminal UI selection/save behavior. The
-`ui-protocol` integration test exercises one helper exchange over a private
-Unix session. Deployment and manager VM scripts probe D-Bus activation,
-portal behavior, and wrapper compatibility at the process boundary.
-
-The crate boundaries provide useful extension seams: a new IPC version belongs
-in `ui-protocol`; new portal option or result rules belong in `domain` and
-`backend`; manager-specific adaptation can be provided as an external command
-without changing the portal backend; and changes to the terminal prompts stay
-inside `terminal-ui`.
+The terminal UI displays the request title and application ID. The
+`parent_window`, `modal`, and `accept_label` values do not create a native
+window relationship or alter terminal prompts. `writable` is returned with a
+successful `OpenFile` response when requested; it does not change route
+selection, file permissions, or file contents. Save requests return a
+proposed target URI only; the application remains responsible for creating
+or writing the file.

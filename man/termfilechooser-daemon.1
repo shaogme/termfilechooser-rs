@@ -11,9 +11,10 @@ bus. Applications reach it through
 .BR xdg-desktop-portal (1)
 after the backend is selected in portals.conf.
 .PP
-The daemon starts a configured terminal and the termfilechooser UI helper for
-each request. It does not open or create the selected file. Applications
-receive local file URIs through the standard portal response.
+The daemon loads one validated configuration snapshot, routes requests to
+executor IDs, opens a private session channel, and starts the configured
+execution location. The first location starts the UI helper in a terminal.
+Both executables must come from the same build and be installed together.
 .SH OPTIONS
 .TP
 .B --help, -h
@@ -33,22 +34,32 @@ or, when XDG_CONFIG_HOME is unset,
 The example configuration is installed under
 .IR share/termfilechooser-rs/config.toml.example .
 .PP
-Terminal launch commands are argv arrays. No shell is used to interpret
-configured arguments.
+The schema version remains 1 and the parser rejects unknown fields. Configure
+one
+.B [[execution_locations]]
+entry with ID
+.BR host ,
+at least one
+.B [[executors]]
+entry, and explicit
+.B [[routes]]
+for supported operations. Routes reference executor IDs and match exact
+operations. Candidates are sorted by executor sort_order; a single candidate
+runs directly and multiple candidates are presented in the helper menu.
 .PP
-Before selecting this backend, create a configuration file with at least one
-.B [[managers]]
-entry. Each entry has a unique ID, display name, sort order, argv command, and
-capabilities. There is no default manager. The helper filters managers by
-request capabilities, runs a sole match directly, and shows a numbered menu
-when multiple entries match. Old
-.B chooser.command
+The host terminal launcher is an argv array and supports
+.BR {ui} ,
+.BR {session_bootstrap} ,
 and
-.B chooser.capabilities
-fields are rejected and must be rewritten by hand. A command that does not
-implement the configured contract stops the request with a diagnostic. See
+.BR {title} .
+The helper receives the bootstrap file path; its one-time credential is not
+passed in argv or environment. No shell parses the launcher. Earlier
+.B [terminal]
+and
+.B [[managers]]
+configuration is rejected. See
 .BR termfilechooser-rs (7)
-for the command protocol.
+for the complete schema and manager result protocol.
 .SH FILES
 .TP
 .I share/xdg-desktop-portal/portals/termfilechooser-rs.portal
@@ -56,6 +67,9 @@ Portal backend descriptor.
 .TP
 .I share/dbus-1/services/org.freedesktop.impl.portal.desktop.termfilechooser_rs.service
 Session bus activation service.
+.TP
+.I share/termfilechooser-rs/config.toml.example
+Example configuration.
 .TP
 .I share/termfilechooser-rs/portals.conf.example
 Example backend selection entry.

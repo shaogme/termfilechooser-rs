@@ -5,18 +5,27 @@ log_level = "info"
 max_parallel_requests = 4
 request_start_timeout_ms = 10000
 interaction_timeout_ms = 0
-ipc_timeout_ms = 5000
-runtime_subdir = "termfilechooser-rs"
 
-[terminal]
-launcher = ["xterm", "-e", "{ui}", "--session", "{session}", "--title", "{title}"]
-title_format = "Select a file"
+[session_channel]
+ipc_timeout_ms = 5000
+max_frame_bytes = 1048576
 
 [chooser]
 initial_directory = "home"
-empty_selection = "cancel"
 
-[[managers]]
+[limits]
+max_uri_count = 256
+max_path_bytes = 4096
+
+[placement]
+default_location = "host"
+
+[[execution_locations]]
+id = "host"
+launcher = ["xterm", "-title", "{title}", "-e", "{ui}", "--session-bootstrap", "{session_bootstrap}"]
+title_format = "Select a file"
+
+[[executors]]
 id = "primary"
 display_name = "Primary files"
 sort_order = 10
@@ -28,9 +37,8 @@ command = [
   "{start_directory}",
   "{result_file}",
 ]
-capabilities = ["open-file", "open-multiple-files", "open-directory", "save-directory"]
 
-[[managers]]
+[[executors]]
 id = "secondary"
 display_name = "Secondary files"
 sort_order = 20
@@ -40,10 +48,23 @@ command = [
   "{start_directory}",
   "{result_file}",
 ]
-capabilities = ["open-file", "open-directory"]
 
-[limits]
-max_uri_count = 256
-max_ipc_frame_bytes = 1048576
-max_path_bytes = 4096
+[[routes]]
+operation = "open-file"
+executors = ["primary", "secondary"]
 
+[[routes]]
+operation = "open-multiple-files"
+executors = ["primary"]
+
+[[routes]]
+operation = "open-directory"
+executors = ["primary", "secondary"]
+
+[[routes]]
+operation = "open-multiple-directories"
+executors = ["primary"]
+
+[[routes]]
+operation = "save-directory"
+executors = ["primary"]

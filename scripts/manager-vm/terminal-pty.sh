@@ -12,6 +12,15 @@ if [[ -r "$scenario_file" ]]; then
 fi
 mkdir -p "$transcript_directory"
 
+while [[ "$#" -gt 0 && "$1" != "-e" ]]; do
+    shift
+done
+if [[ "$#" -eq 0 ]]; then
+    printf '%s\n' 'terminal launcher did not receive an -e command boundary' >&2
+    exit 2
+fi
+shift
+
 status=0
 "$expect_bin" -f "$expect_script" -- "$@" || status=$?
 printf 'scenario=%s exit=%s\n' "$scenario" "$status" > "$transcript_directory/$scenario.exit"

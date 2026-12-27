@@ -3,14 +3,12 @@
 mod dbus;
 mod options;
 mod response;
+mod runtime;
 mod service;
-mod session;
-mod terminal;
 
 pub use dbus::BackendInterface;
-pub use service::{BackendService, RequestExecutor, RequestFuture, UnavailableExecutor};
-pub use session::{RequestSession, SessionError};
-pub use terminal::{TerminalExecutor, TerminalExecutorOptions};
+pub use runtime::{BackendRuntime, BackendRuntimeOptions};
+pub use service::{BackendService, RequestExecutionError, RequestFuture, RequestPipeline};
 
 pub const BACKEND_BUS_NAME: &str = "org.freedesktop.impl.portal.desktop.termfilechooser_rs";
 pub const BACKEND_OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";

@@ -5,9 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-libc.workspace = true
 termfilechooser-domain.workspace = true
-termfilechooser-ui-protocol.workspace = true
+termfilechooser-execution-location.workspace = true
+termfilechooser-routing-protocol.workspace = true
+termfilechooser-session-channel.workspace = true
 tokio.workspace = true
 zbus.workspace = true
 

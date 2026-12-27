@@ -82,23 +82,29 @@ cp /usr/local/share/termfilechooser-rs/config.toml.example \
   "${XDG_CONFIG_HOME:-$HOME/.config}/termfilechooser-rs/config.toml"
 ```
 
-Edit `config.toml` before starting the portal backend. In particular, replace
-the example manager paths with an executable wrapper that exists on your
-system. The daemon and each helper read this file when they start. Restart the
-portal backend after changing it.
+Edit `config.toml` before starting the portal backend. Replace the example
+executor paths with an executable wrapper that exists on your system. The
+daemon loads and freezes this file once at startup; the helper receives the
+resolved request task over its session channel. Restart the portal backend
+after changing the file.
 
-Here is a small configuration with one manager:
+Here is a small configuration with one executor and two explicit routes:
 
 ```toml
 schema_version = 1
 
-[terminal]
-launcher = ["xterm", "-e", "{ui}", "--session", "{session}", "--title", "{title}"]
-
 [chooser]
 initial_directory = "home"
 
-[[managers]]
+[placement]
+default_location = "host"
+
+[[execution_locations]]
+id = "host"
+launcher = ["xterm", "-title", "{title}", "-e", "{ui}", "--session-bootstrap", "{session_bootstrap}"]
+title_format = "Select a file"
+
+[[executors]]
 id = "files"
 display_name = "Files"
 sort_order = 10
@@ -108,7 +114,14 @@ command = [
   "{start_directory}",
   "{result_file}",
 ]
-capabilities = ["open-file", "open-multiple-files", "open-directory", "save-directory"]
+
+[[routes]]
+operation = "open-file"
+executors = ["files"]
+
+[[routes]]
+operation = "save-directory"
+executors = ["files"]
 ```
 
 `command` is an argument vector, not a shell command line. The program is
@@ -119,29 +132,21 @@ arguments or shell logic. The available placeholders are:
 | Placeholder | Expanded value |
 | --- | --- |
 | `{ui}` | The `termfilechooser-ui` executable installed beside the daemon. |
-| `{session}` | The helper session identifier. |
+| `{session_bootstrap}` | Private bootstrap file path used by the helper to attach to the daemon session. |
 | `{title}` | The formatted portal request title. |
 | `{operation}` | `open-file`, `open-multiple-files`, `open-directory`, `open-multiple-directories`, or `save-directory`. |
 | `{start_directory}` | The selected initial directory; the manager also runs with it as its working directory. |
 | `{result_file}` | Private per-request file where the manager command must write its result. |
 
-A manager needs `open-file` for single-file opens and `open-multiple-files`
-for multiple-file opens. It needs `open-directory` for single-directory opens
-and `open-multiple-directories` for multiple-directory opens. The two
-multiple-selection capabilities also require their corresponding single
-capability. A request only matches a manager that declares its exact
-operation; `open-directory` alone does not qualify for a multiple-directory
-request. `save-directory` handles the directory-selection stage of a save
-request. If several configured managers match a request, the helper shows a
-menu in ascending `sort_order`; if only one matches, it starts that command
-directly.
-Add `open-multiple-directories` together with `open-directory` only when the
-configured wrapper can return several directories.
+A `[[routes]]` entry names the exact operation and executor IDs. The daemon
+sorts candidates by `sort_order`; the helper runs one candidate directly or
+prompts when several match. `open-directory` never acts as a fallback for
+`open-multiple-directories`. Writable OpenFile requests use the same route as
+ordinary opens.
 
-**Manager configuration and wrapper interface changed incompatibly.** Replace
-`open-multiple`, `{intent}`, `{multiple}`, and the old four-argument wrapper
-interface with the operation-based interface above. The configuration schema
-remains version `1`, but old capabilities and placeholders are rejected.
+**Configuration and helper startup changed incompatibly.** The old
+`[terminal]`, `[[managers]]`, capability, runtime-directory, and `--session`
+formats are rejected. Schema version remains `1`; there is no migration path.
 
 ### Manager result protocol
 
@@ -213,7 +218,7 @@ termfilechooser-daemon --help
 ```
 
 Configuration errors include the file path and a description of the invalid
-setting. A missing file or a file without at least one `[[managers]]` entry
+setting. A missing file or a file without at least one `[[executors]]` entry
 cannot start the backend.
 
 ## Supported behavior and limits
